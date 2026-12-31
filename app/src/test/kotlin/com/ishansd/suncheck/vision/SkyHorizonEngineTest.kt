@@ -49,4 +49,30 @@ class SkyHorizonEngineTest {
         assertTrue("Expected South obstruction near 22°, got $southElev", abs(southElev - 22.0) < 4.0)
         assertTrue("South bin should be marked scanned", fused.scannedMask[36])
     }
+
+    @Test
+    fun neuralSkyMaskProcessorExtractsHorizonAndHandlesOverhangingCanopy() {
+        val w = 64
+        val h = 64
+        val prob = FloatArray(w * h)
+        // Left half: sky top 60%, solid building bottom 40%
+        // Right half: overhanging tree branch top 25%, open sky middle 50%, ground wall bottom 25%
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val isSky = if (x < w / 2) {
+                    y < (h * 0.60).toInt()
+                } else {
+                    y in (h * 0.25).toInt() until (h * 0.75).toInt()
+                }
+                prob[y * w + x] = if (isSky) 0.95f else 0.05f
+            }
+        }
+
+        val frame = NeuralSkyMaskProcessor.toSkyOverlayFrame(prob, w, h)
+        assertTrue("Expected 2D mask populated", frame.mask2d != null && frame.maskWidth == 64 && frame.maskHeight == 64)
+        val leftHorizon = frame.horizonYNormalized[10]
+        val rightHorizon = frame.horizonYNormalized[38]
+        assertTrue("Expected left rising-building horizon ~0.60, got $leftHorizon", abs(leftHorizon - 0.60f) < 0.06f)
+        assertTrue("Expected right overhanging-branch sky fraction ~0.50, got $rightHorizon", abs(rightHorizon - 0.50f) < 0.08f)
+    }
 }

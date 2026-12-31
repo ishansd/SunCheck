@@ -64,6 +64,10 @@ android {
     shaders = false
   }
 
+  androidResources {
+    noCompress += "tflite"
+  }
+
   packaging {
     resources {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -100,6 +104,9 @@ dependencies {
   implementation(libs.androidx.camera.camera2)
   implementation(libs.androidx.camera.lifecycle)
   implementation(libs.androidx.camera.view)
+
+  // On-device AI sky segmentation (Google AI Edge LiteRT)
+  implementation(libs.litert)
 
   // Tooling
   debugImplementation(libs.androidx.compose.ui.tooling)

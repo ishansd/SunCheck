@@ -22,25 +22,35 @@ data class SkySignature(
 )
 
 /**
- * Result of analyzing a single upright camera frame for the sky/obstruction boundary.
- * [horizonYNormalized] has length [COLUMNS]; each value in [0f..1f] is the normalized Y
- * screen coordinate (0 = top of screen, 1 = bottom of screen) where clear sky ends and
- * trees/walls/buildings begin.
+ * Result of analyzing a single upright camera frame for sky vs. obstructions.
+ * - [horizonYNormalized]: length [SkyHorizonEngine.COLUMNS], each value in [0f..1f] (0 = top, 1 = bottom)
+ *   representing the effective horizon boundary for fusing into the 360° HorizonProfile.
+ * - [mask2d]: optional compact 2D binary sky mask (1 = sky, 0 = obstruction, 2 = contour edge)
+ *   of dimensions [maskWidth] x [maskHeight] produced by the on-device neural segmenter.
  */
 data class SkyOverlayFrame(
     val horizonYNormalized: FloatArray,
-    val clearSkyRatio: Float
+    val clearSkyRatio: Float,
+    val mask2d: ByteArray? = null,
+    val maskWidth: Int = 0,
+    val maskHeight: Int = 0
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is SkyOverlayFrame) return false
         return horizonYNormalized.contentEquals(other.horizonYNormalized) &&
-            clearSkyRatio == other.clearSkyRatio
+            clearSkyRatio == other.clearSkyRatio &&
+            maskWidth == other.maskWidth &&
+            maskHeight == other.maskHeight &&
+            (mask2d?.contentEquals(other.mask2d) ?: (other.mask2d == null))
     }
 
     override fun hashCode(): Int {
         var result = horizonYNormalized.contentHashCode()
         result = 31 * result + clearSkyRatio.hashCode()
+        result = 31 * result + maskWidth
+        result = 31 * result + maskHeight
+        result = 31 * result + (mask2d?.contentHashCode() ?: 0)
         return result
     }
 }

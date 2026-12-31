@@ -29,10 +29,9 @@ In Obtainium → **Import/Export** → **Obtainium Import** (or paste URL direct
 ## How to Use on Your Terrace
 
 1. Stand at the terrace spot where you want panels (hold phone at planned panel height) and tap **Start Terrace Scan**.
-2. Tilt your phone **UP at open sky** for 1 second so SunCheck learns today's sky color (works on sunny, hazy, or cloudy skies).
-3. Slowly turn in a circle (focusing **East → South → West**). Green = clear sky, Red = trees/walls/water tanks.
-4. *(Optional)* If steel rebar throws off your phone's compass, aim the center reticle at the sun and tap **Sun Lock** to lock exact True North astronomically.
-5. Tap **See My Solar Score** for your 0–100 score, #1 shadow culprit, interactive **Raise Panel Stand (+0–3 m)** simulator, INR/USD yearly savings, and **Copy PVGIS** export.
+2. Slowly turn in a circle (focusing **East → South → West**). An on-device **2.35 MB LiteRT U²-Net sky segmentation model** (Wolosky-Net, 100% offline, zero calibration) automatically traces trees, white parapet walls, water tanks, and hazy distant buildings — Green = clear sky, Red = obstructions.
+3. *(Optional)* If steel rebar throws off your phone's compass, aim the center reticle at the sun in daytime and tap **Sun Lock** to lock exact True North astronomically.
+4. Tap **See My Solar Score** for your 0–100 score, #1 shadow culprit, interactive **Raise Panel Stand (+0–3 m)** simulator, INR/USD yearly savings, and **Copy PVGIS** export.
 
 ## Cutting a New Release
 

@@ -214,20 +214,13 @@ fun HomeScreen(
             )
             StepRow(
                 stepNumber = "1",
-                icon = Icons.Rounded.WbSunny,
-                tint = SunAmberDark,
-                title = "Aim straight up at the sky (1 sec)",
-                subtitle = "Learns today's sky color — works on sunny or cloudy days."
-            )
-            StepRow(
-                stepNumber = "2",
                 icon = Icons.Rounded.Explore,
                 tint = SkyBlue,
                 title = "Turn slowly around your terrace",
-                subtitle = "Green = clear sky, Red = trees, walls & water tanks."
+                subtitle = "On-device AI automatically traces trees, white walls, water tanks & distant buildings (works sunny or cloudy)."
             )
             StepRow(
-                stepNumber = "3",
+                stepNumber = "2",
                 icon = Icons.Rounded.CheckCircle,
                 tint = LeafGreen,
                 title = "Get your Solar Score & savings",

@@ -86,6 +86,11 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
         }
     }
 
+    // Load on-device LiteRT sky-segmentation model once in the background
+    LaunchedEffect(Unit) {
+        vm.initAiSegmenter(context.applicationContext)
+    }
+
     // Stream GPS updates once permitted
     LaunchedEffect(hasLocationPermission) {
         if (hasLocationPermission) {

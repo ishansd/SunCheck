@@ -1,7 +1,9 @@
 package com.ishansd.suncheck.ui
 
+import android.content.Context
 import androidx.camera.core.ImageProxy
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import com.ishansd.suncheck.solar.CurrencyMode
 import com.ishansd.suncheck.solar.GeoLocation
 import com.ishansd.suncheck.solar.HorizonProfile
@@ -13,10 +15,13 @@ import com.ishansd.suncheck.vision.CameraPose
 import com.ishansd.suncheck.vision.SkyHorizonEngine
 import com.ishansd.suncheck.vision.SkyOverlayFrame
 import com.ishansd.suncheck.vision.SkySignature
+import com.ishansd.suncheck.vision.TfliteSkySegmenter
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -33,6 +38,7 @@ data class SunCheckUiState(
     val fov: CameraFov = CameraFov(),
     val azimuthOffsetDeg: Float = 0f,
     val sunLocked: Boolean = false,
+    val isAiModelReady: Boolean = false,
     val skySignature: SkySignature? = null,
     val skySensitivity: Float = 1.0f,
     val overlayFrame: SkyOverlayFrame? = null,
@@ -60,8 +66,26 @@ class SunCheckViewModel : ViewModel() {
 
     private val pendingManualSkyCapture = AtomicBoolean(false)
     private val latestYuvRef = AtomicReference<Triple<FloatArray, FloatArray, FloatArray>?>(null)
+    private val aiSegmenterRef = AtomicReference<TfliteSkySegmenter?>(null)
+    private val aiInitStarted = AtomicBoolean(false)
     private var lastFrameAnalyzeMs: Long = 0L
     private var upwardSteadyFrames: Int = 0
+
+    fun initAiSegmenter(appContext: Context) {
+        if (!aiInitStarted.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.Default) {
+            val seg = TfliteSkySegmenter.createOrNull(appContext)
+            if (seg != null) {
+                aiSegmenterRef.set(seg)
+                _uiState.update { it.copy(isAiModelReady = true) }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        aiSegmenterRef.getAndSet(null)?.close()
+    }
 
     fun onLocationUpdated(location: GeoLocation) {
         _uiState.update { state ->
@@ -152,47 +176,52 @@ class SunCheckViewModel : ViewModel() {
     }
 
     /**
-     * Processes a CameraX ImageProxy at ~12-15 Hz on the background analyzer thread.
+     * Processes a CameraX ImageProxy on the background analyzer thread.
+     * Uses on-device LiteRT Wolosky-Net U2-Net when available (zero calibration, 2D pixel mask);
+     * gracefully falls back to v1.0 zenith-calibrated YUV heuristic if model is unavailable.
      */
     fun analyzeCameraFrame(imageProxy: ImageProxy) {
-        val now = System.currentTimeMillis()
-        if (now - lastFrameAnalyzeMs < 75L) return
-        lastFrameAnalyzeMs = now
-
         val state = _uiState.value
         if (state.screen != AppScreen.SCANNER) return
 
-        val yuv = SkyHorizonEngine.downsampleImageProxyToUprightYuv(imageProxy)
-        latestYuvRef.set(yuv)
+        val now = System.currentTimeMillis()
+        val aiSeg = aiSegmenterRef.get()
+        val throttleMs = if (aiSeg != null) 110L else 75L
+        if (now - lastFrameAnalyzeMs < throttleMs) return
+        lastFrameAnalyzeMs = now
 
-        // Step 1: Calibrate sky signature automatically when tilted up toward open sky (>= 42°)
-        // or immediately when user taps "Lock Sky Now".
-        var sky = state.skySignature
-        if (sky == null) {
-            if (pendingManualSkyCapture.getAndSet(false)) {
-                sky = SkyHorizonEngine.calibrateSkySignature(yuv.first, yuv.second, yuv.third)
-            } else if (state.pose.hasSensor && state.pose.pitchDeg >= 42f) {
-                upwardSteadyFrames++
-                if (upwardSteadyFrames >= 5) {
+        val overlay: SkyOverlayFrame = if (aiSeg != null) {
+            aiSeg.segment(imageProxy)
+        } else {
+            val yuv = SkyHorizonEngine.downsampleImageProxyToUprightYuv(imageProxy)
+            latestYuvRef.set(yuv)
+
+            var sky = state.skySignature
+            if (sky == null) {
+                if (pendingManualSkyCapture.getAndSet(false)) {
                     sky = SkyHorizonEngine.calibrateSkySignature(yuv.first, yuv.second, yuv.third)
+                } else if (state.pose.hasSensor && state.pose.pitchDeg >= 42f) {
+                    upwardSteadyFrames++
+                    if (upwardSteadyFrames >= 5) {
+                        sky = SkyHorizonEngine.calibrateSkySignature(yuv.first, yuv.second, yuv.third)
+                    }
+                } else {
+                    upwardSteadyFrames = 0
                 }
-            } else {
-                upwardSteadyFrames = 0
+                if (sky != null) {
+                    _uiState.update { it.copy(skySignature = sky) }
+                }
+                return
             }
-            if (sky != null) {
-                _uiState.update { it.copy(skySignature = sky) }
-            }
-            return
-        }
 
-        // Step 2: Segment sky vs trees/obstructions & fuse into 360° horizon
-        val overlay = SkyHorizonEngine.extractHorizonLine(
-            yGrid = yuv.first,
-            uGrid = yuv.second,
-            vGrid = yuv.third,
-            sky = sky,
-            sensitivity = state.skySensitivity
-        )
+            SkyHorizonEngine.extractHorizonLine(
+                yGrid = yuv.first,
+                uGrid = yuv.second,
+                vGrid = yuv.third,
+                sky = sky,
+                sensitivity = state.skySensitivity
+            )
+        }
 
         val updatedHorizon = if (state.pose.hasSensor) {
             SkyHorizonEngine.fuseHorizonIntoProfile(

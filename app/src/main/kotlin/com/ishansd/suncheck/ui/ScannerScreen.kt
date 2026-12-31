@@ -1,5 +1,6 @@
 package com.ishansd.suncheck.ui
 
+import android.graphics.Bitmap
 import android.util.Size
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -51,9 +52,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -150,7 +154,8 @@ fun ScannerScreen(
             }
         )
 
-        // 2. Live AR Sky-vs-Obstruction Overlay + Projected Sun Arcs
+        // 2. Live AR Sky-vs-Obstruction Overlay (2D AI Mask or 1D Fallback) + Projected Sun Arcs
+        val readyToScan = state.isAiModelReady || state.skySignature != null
         SkyArOverlayCanvas(
             overlay = state.overlayFrame,
             pose = state.pose,
@@ -158,7 +163,7 @@ fun ScannerScreen(
             fov = state.fov,
             summerArc = summerArc,
             winterArc = winterArc,
-            skyCalibrated = state.skySignature != null,
+            skyCalibrated = readyToScan,
             modifier = Modifier.fillMaxSize()
         )
 
@@ -245,7 +250,7 @@ fun ScannerScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    if (state.skySignature == null) {
+                    if (!state.isAiModelReady && state.skySignature == null) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "Step 1: Tilt phone UP at open sky",
@@ -274,18 +279,37 @@ fun ScannerScreen(
                         )
                         val pct = (state.solarArcCoverage * 100f).roundToInt()
                         Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = if (pct < 85) {
+                                        "Slowly turn in a circle ($pct%)"
+                                    } else {
+                                        "Great scan! Ready for your score"
+                                    },
+                                    color = if (pct < 85) Color.White else Color(0xFF4ADE80),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                if (state.isAiModelReady) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = LeafGreen.copy(alpha = 0.35f)
+                                    ) {
+                                        Text(
+                                            text = "AI Sky",
+                                            color = Color(0xFF86EFAC),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
                             Text(
-                                text = if (pct < 85) {
-                                    "Step 2: Slowly turn in a circle ($pct%)"
-                                } else {
-                                    "Great scan! Ready for your score"
-                                },
-                                color = if (pct < 85) Color.White else Color(0xFF4ADE80),
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "Keep the green/red line on your treetops & terrace walls (focus East → South → West).",
+                                text = "Sweep East → South → West. Green = clear sky, Red = trees, walls & buildings.",
                                 color = Color.White.copy(alpha = 0.82f),
                                 style = MaterialTheme.typography.bodySmall
                             )
@@ -309,7 +333,7 @@ fun ScannerScreen(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (state.skySignature != null) {
+                if (!state.isAiModelReady && state.skySignature != null) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -352,7 +376,8 @@ fun ScannerScreen(
                         )
                     }
 
-                    val canFinish = state.skySignature != null && state.horizon.totalCoverageFraction >= 0.10f
+                    val canFinish = (state.isAiModelReady || state.skySignature != null) &&
+                        state.horizon.totalCoverageFraction >= 0.10f
                     Button(
                         onClick = onFinish,
                         enabled = canFinish,
@@ -392,12 +417,33 @@ private fun SkyArOverlayCanvas(
     skyCalibrated: Boolean,
     modifier: Modifier = Modifier
 ) {
+    val maskBitmap = remember(overlay?.mask2d, overlay?.maskWidth, overlay?.maskHeight) {
+        val m = overlay?.mask2d ?: return@remember null
+        val mw = overlay.maskWidth
+        val mh = overlay.maskHeight
+        if (mw <= 0 || mh <= 0 || m.size < mw * mh) return@remember null
+        val pixels = IntArray(mw * mh) { idx ->
+            when (m[idx].toInt()) {
+                2 -> 0xE6FFFFFF.toInt() // crisp white edge contour
+                1 -> 0x3316A34A          // translucent green clear sky
+                else -> 0x45DC2626       // translucent red obstruction
+            }
+        }
+        Bitmap.createBitmap(pixels, mw, mh, Bitmap.Config.ARGB_8888).asImageBitmap()
+    }
+
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
 
-        // 1. Draw translucent Green (Sky) and Red (Trees/Walls) overlay when calibrated
-        if (skyCalibrated && overlay != null && overlay.horizonYNormalized.isNotEmpty()) {
+        // 1. Draw translucent Green (Sky) and Red (Trees/Walls/Buildings) overlay
+        if (skyCalibrated && maskBitmap != null) {
+            drawImage(
+                image = maskBitmap,
+                dstOffset = IntOffset.Zero,
+                dstSize = IntSize(w.roundToInt(), h.roundToInt())
+            )
+        } else if (skyCalibrated && overlay != null && overlay.horizonYNormalized.isNotEmpty()) {
             val cols = overlay.horizonYNormalized.size
             val skyPath = Path().apply {
                 moveTo(0f, 0f)
