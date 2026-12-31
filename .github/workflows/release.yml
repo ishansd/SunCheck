@@ -1,0 +1,96 @@
+name: Build & Publish Android Release APK
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version from tag
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${VERSION%%-*}"
+          MAJOR=${MAJOR:-1}
+          MINOR=${MINOR:-0}
+          PATCH=${PATCH:-0}
+          VERSION_CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Decode release keystore
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/suncheck-release.jks"
+            echo "keystore_file=${RUNNER_TEMP}/suncheck-release.jks" >> "$GITHUB_OUTPUT"
+          else
+            echo "WARNING: KEYSTORE_BASE64 secret not set; falling back to debug signing."
+            echo "keystore_file=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run unit tests & build signed release APK
+        env:
+          KEYSTORE_FILE: ${{ steps.keystore.outputs.keystore_file }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./gradlew testDebugUnitTest assembleRelease \
+            -PversionName="${{ steps.ver.outputs.version_name }}" \
+            -PversionCode="${{ steps.ver.outputs.version_code }}"
+
+      - name: Prepare release artifacts
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          APK_OUT="SunCheck-${TAG}.apk"
+          cp "$APK_SRC" "$APK_OUT"
+          sha256sum "$APK_OUT" > "${APK_OUT}.sha256"
+          ls -lh "$APK_OUT" "${APK_OUT}.sha256"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: SunCheck ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            SunCheck-${{ steps.ver.outputs.tag }}.apk
+            SunCheck-${{ steps.ver.outputs.tag }}.apk.sha256
