@@ -149,11 +149,13 @@ object SolarPotentialEngine {
             if (lossPct >= 2) {
                 val (dirName, shortCode) = SECTOR_NAMES[worstSector]
                 val peakElev = peakElevationInSector(effectiveHorizon, worstSector)
+                val dominantKind = dominantKindInSector(effectiveHorizon, worstSector)
                 val worstMonths = formatWorstMonths(sectorMonthLoss[worstSector])
                 val timeWindow = "${formatHour(sectorEarliestHour[worstSector])}–${formatHour(sectorLatestHour[worstSector])}"
                 ShadowCulprit(
                     directionLabel = dirName,
                     shortCode = shortCode,
+                    obstructionKind = dominantKind,
                     percentAnnualLoss = lossPct,
                     peakElevationDeg = peakElev,
                     worstMonthsLabel = worstMonths,
@@ -204,6 +206,28 @@ object SolarPotentialEngine {
             offset += 5.0
         }
         return peak.roundToInt()
+    }
+
+    private fun dominantKindInSector(horizon: HorizonProfile, sector: Int): ObstructionKind {
+        val centerAz = sector * 45.0
+        var treeWeight = 0.0
+        var bldgWeight = 0.0
+        var offset = -20.0
+        while (offset <= 20.0) {
+            val az = centerAz + offset
+            val el = horizon.elevationAt(az)
+            when (horizon.kindAt(az)) {
+                ObstructionKind.TREE -> treeWeight += el
+                ObstructionKind.BUILDING -> bldgWeight += el
+                ObstructionKind.NONE -> Unit
+            }
+            offset += 5.0
+        }
+        return when {
+            treeWeight > bldgWeight && treeWeight > 10.0 -> ObstructionKind.TREE
+            bldgWeight > 10.0 -> ObstructionKind.BUILDING
+            else -> ObstructionKind.NONE
+        }
     }
 
     private fun formatWorstMonths(monthLoss: DoubleArray): String {

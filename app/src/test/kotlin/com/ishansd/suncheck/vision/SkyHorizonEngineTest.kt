@@ -51,28 +51,33 @@ class SkyHorizonEngineTest {
     }
 
     @Test
-    fun neuralSkyMaskProcessorExtractsHorizonAndHandlesOverhangingCanopy() {
+    fun neuralSkyMaskProcessorExtractsHorizonAndDistinguishesTreeVsBuilding() {
         val w = 64
         val h = 64
-        val prob = FloatArray(w * h)
-        // Left half: sky top 60%, solid building bottom 40%
-        // Right half: overhanging tree branch top 25%, open sky middle 50%, ground wall bottom 25%
+        val classMap = IntArray(w * h)
+        // Left half: sky (class 2) top 60%, building (class 1) bottom 40%
+        // Right half: overhanging tree branch (class 4) top 25%, open sky (class 2) middle 50%, palm (class 72) bottom 25%
         for (y in 0 until h) {
             for (x in 0 until w) {
-                val isSky = if (x < w / 2) {
-                    y < (h * 0.60).toInt()
+                classMap[y * w + x] = if (x < w / 2) {
+                    if (y < (h * 0.60).toInt()) 2 else 1
                 } else {
-                    y in (h * 0.25).toInt() until (h * 0.75).toInt()
+                    when {
+                        y < (h * 0.25).toInt() -> 4
+                        y < (h * 0.75).toInt() -> 2
+                        else -> 72
+                    }
                 }
-                prob[y * w + x] = if (isSky) 0.95f else 0.05f
             }
         }
 
-        val frame = NeuralSkyMaskProcessor.toSkyOverlayFrame(prob, w, h)
+        val frame = NeuralSkyMaskProcessor.fromAde20kClassMap(classMap, w, h)
         assertTrue("Expected 2D mask populated", frame.mask2d != null && frame.maskWidth == 64 && frame.maskHeight == 64)
         val leftHorizon = frame.horizonYNormalized[10]
         val rightHorizon = frame.horizonYNormalized[38]
         assertTrue("Expected left rising-building horizon ~0.60, got $leftHorizon", abs(leftHorizon - 0.60f) < 0.06f)
         assertTrue("Expected right overhanging-branch sky fraction ~0.50, got $rightHorizon", abs(rightHorizon - 0.50f) < 0.08f)
+        assertTrue("Left column should be BUILDING", frame.columnKinds!![10] == com.ishansd.suncheck.solar.ObstructionKind.BUILDING.code)
+        assertTrue("Right column should be TREE", frame.columnKinds!![38] == com.ishansd.suncheck.solar.ObstructionKind.TREE.code)
     }
 }

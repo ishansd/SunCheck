@@ -45,17 +45,43 @@ data class SunAngle(
 )
 
 /**
+ * Semantic category of the obstruction blocking a compass bin (identified by ADE20K multiclass AI).
+ */
+enum class ObstructionKind(val code: Byte, val label: String) {
+    NONE(0, "Obstruction"),
+    TREE(1, "Tree / Foliage"),
+    BUILDING(2, "Building / Wall");
+
+    companion object {
+        fun fromCode(code: Byte): ObstructionKind = when (code.toInt()) {
+            1 -> TREE
+            2 -> BUILDING
+            else -> NONE
+        }
+    }
+}
+
+/**
  * 360-degree terrace obstruction horizon sampled in 5-degree azimuth bins (72 bins).
  * Each bin stores the maximum elevation angle (0..90 deg) blocked by trees, walls,
- * water tanks, or neighboring structures in that compass direction.
+ * water tanks, or neighboring structures, plus the dominant semantic [ObstructionKind].
  */
 data class HorizonProfile(
     val elevationsDeg: FloatArray,
-    val scannedMask: BooleanArray
+    val scannedMask: BooleanArray,
+    val obstructionKinds: ByteArray = ByteArray(BIN_COUNT) { ObstructionKind.NONE.code }
 ) {
     init {
         require(elevationsDeg.size == BIN_COUNT) { "Expected $BIN_COUNT horizon bins" }
         require(scannedMask.size == BIN_COUNT) { "Expected $BIN_COUNT mask entries" }
+        require(obstructionKinds.size == BIN_COUNT) { "Expected $BIN_COUNT kind entries" }
+    }
+
+    /** Returns the dominant semantic obstruction kind at any compass azimuth. */
+    fun kindAt(azimuthDeg: Double): ObstructionKind {
+        val norm = ((azimuthDeg % 360.0) + 360.0) % 360.0
+        val bin = ((norm / BIN_STEP_DEG).toInt()) % BIN_COUNT
+        return ObstructionKind.fromCode(obstructionKinds[bin])
     }
 
     /** Returns the obstruction elevation (deg) at any compass azimuth via linear interpolation. */
@@ -113,7 +139,7 @@ data class HorizonProfile(
                 Math.toDegrees(atan2(newHeight, obstacleDistanceMeters)).toFloat()
             }
         }
-        return HorizonProfile(adjusted, scannedMask.copyOf())
+        return HorizonProfile(adjusted, scannedMask.copyOf(), obstructionKinds.copyOf())
     }
 
     /**
@@ -135,12 +161,14 @@ data class HorizonProfile(
         if (this === other) return true
         if (other !is HorizonProfile) return false
         return elevationsDeg.contentEquals(other.elevationsDeg) &&
-            scannedMask.contentEquals(other.scannedMask)
+            scannedMask.contentEquals(other.scannedMask) &&
+            obstructionKinds.contentEquals(other.obstructionKinds)
     }
 
     override fun hashCode(): Int {
         var result = elevationsDeg.contentHashCode()
         result = 31 * result + scannedMask.contentHashCode()
+        result = 31 * result + obstructionKinds.contentHashCode()
         return result
     }
 
@@ -165,6 +193,7 @@ data class HorizonProfile(
          * - Neighboring parapet & building to the West (245°..285°, peaking at ~26°)
          */
         fun demoTerraceWithTrees(): HorizonProfile {
+            val kinds = ByteArray(BIN_COUNT) { ObstructionKind.BUILDING.code }
             val els = FloatArray(BIN_COUNT) { i ->
                 val az = i * BIN_STEP_DEG
                 var h = 7f // low terrace parapet all around
@@ -172,7 +201,11 @@ data class HorizonProfile(
                 val seDist = abs(az - 130.0)
                 if (seDist < 32.0) {
                     val canopy = 39.0 * exp(-(seDist * seDist) / (2.0 * 14.0 * 14.0))
-                    h = max(h, (7.0 + canopy).toFloat())
+                    val treeH = (7.0 + canopy).toFloat()
+                    if (treeH > h) {
+                        h = treeH
+                        kinds[i] = ObstructionKind.TREE.code
+                    }
                 }
                 // West neighboring building + small tree
                 val wDist = abs(az - 265.0)
@@ -188,7 +221,7 @@ data class HorizonProfile(
                 }
                 h.coerceIn(0f, 85f)
             }
-            return HorizonProfile(els, BooleanArray(BIN_COUNT) { true })
+            return HorizonProfile(els, BooleanArray(BIN_COUNT) { true }, kinds)
         }
     }
 }
@@ -227,6 +260,7 @@ data class MonthlySolarStats(
 data class ShadowCulprit(
     val directionLabel: String,   // e.g. "Southeast"
     val shortCode: String,        // e.g. "SE"
+    val obstructionKind: ObstructionKind = ObstructionKind.NONE,
     val percentAnnualLoss: Int,   // e.g. 11
     val peakElevationDeg: Int,
     val worstMonthsLabel: String, // e.g. "Nov–Jan"

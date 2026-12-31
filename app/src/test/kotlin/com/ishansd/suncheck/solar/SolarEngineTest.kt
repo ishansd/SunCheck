@@ -68,6 +68,7 @@ class SolarEngineTest {
 
         assertNotNull("Expected a primary shadow culprit", baseReport.primaryCulprit)
         assertEquals("SE", baseReport.primaryCulprit!!.shortCode)
+        assertEquals(ObstructionKind.TREE, baseReport.primaryCulprit!!.obstructionKind)
         assertTrue("Demo score should be below 100", baseReport.solarScore in 55..94)
         assertTrue(
             "Raising stand by 2.5m should improve score (${baseReport.solarScore} -> ${raisedReport.solarScore})",

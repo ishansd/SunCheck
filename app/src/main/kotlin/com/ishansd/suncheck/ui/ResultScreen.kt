@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Apartment
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -61,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import com.ishansd.suncheck.solar.CurrencyMode
 import com.ishansd.suncheck.solar.GeoLocation
 import com.ishansd.suncheck.solar.HorizonProfile
+import com.ishansd.suncheck.solar.ObstructionKind
 import com.ishansd.suncheck.solar.SolarPotentialEngine
 import com.ishansd.suncheck.solar.SolarReport
 import com.ishansd.suncheck.solar.SunAngle
@@ -224,7 +226,12 @@ fun ResultScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Icon(
-                    imageVector = if (culprit != null) Icons.Rounded.Park else Icons.Rounded.CheckCircle,
+                    imageVector = when (culprit?.obstructionKind) {
+                        ObstructionKind.TREE -> Icons.Rounded.Park
+                        ObstructionKind.BUILDING -> Icons.Rounded.Apartment
+                        ObstructionKind.NONE -> Icons.Rounded.Park
+                        null -> Icons.Rounded.CheckCircle
+                    },
                     contentDescription = null,
                     tint = if (culprit != null) Color(0xFFEA580C) else LeafGreen,
                     modifier = Modifier.size(28.dp)
@@ -232,7 +239,12 @@ fun ResultScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = if (culprit != null) {
-                            "Biggest Shadow: ${culprit.directionLabel} (${culprit.shortCode})"
+                            val kindTitle = when (culprit.obstructionKind) {
+                                ObstructionKind.TREE -> "Tree"
+                                ObstructionKind.BUILDING -> "Building / Wall"
+                                ObstructionKind.NONE -> "Obstruction"
+                            }
+                            "Biggest Shadow: ${culprit.directionLabel} $kindTitle (${culprit.shortCode})"
                         } else {
                             "No Major Tree or Wall Shadows!"
                         },
@@ -241,7 +253,12 @@ fun ResultScreen(
                     )
                     Text(
                         text = if (culprit != null) {
-                            "Blocks about ${culprit.percentAnnualLoss}% of your yearly solar power (reaches ~${culprit.peakElevationDeg}° high — worst in ${culprit.worstMonthsLabel}, around ${culprit.timeWindowLabel})."
+                            val advice = when (culprit.obstructionKind) {
+                                ObstructionKind.TREE -> " Trimming this tree or raising the panel stand can recover most of it."
+                                ObstructionKind.BUILDING -> " Try raising the panel stand or shifting panels away from this wall."
+                                ObstructionKind.NONE -> ""
+                            }
+                            "Blocks about ${culprit.percentAnnualLoss}% of your yearly solar power (reaches ~${culprit.peakElevationDeg}° high — worst in ${culprit.worstMonthsLabel}, around ${culprit.timeWindowLabel}).$advice"
                         } else {
                             "Your sky view is ${report.skyViewFactorPercent}% open. You don't need to trim anything or build a tall frame."
                         },
@@ -477,10 +494,11 @@ fun ResultScreen(
                         )
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    LegendDot(SunGold, "Summer (Jun)")
-                    LegendDot(Color(0xFFEA580C), "Winter (Dec)")
-                    LegendDot(Color(0xFF1E293B), "Trees & Walls")
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    LegendDot(SunGold, "Summer")
+                    LegendDot(Color(0xFFEA580C), "Winter")
+                    LegendDot(Color(0xFFB45309), "Trees")
+                    LegendDot(Color(0xFF1E293B), "Walls/Bldgs")
                 }
             }
         }
@@ -684,20 +702,31 @@ private fun HorizonVsSunChart(
         drawSunCurve(report.summerArc, SunGold, dashed = false)
         drawSunCurve(report.winterArc, Color(0xFFEA580C), dashed = true)
 
-        // Draw Tree/Wall Obstruction Silhouette
-        val silhouette = Path().apply {
-            moveTo(0f, h)
-            val steps = 60
-            for (s in 0..steps) {
-                val rel = (s.toDouble() / steps) * 240.0
-                val az = if (isNorthernHemisphere) 60.0 + rel else (240.0 + rel) % 360.0
-                val el = report.effectiveHorizon.elevationAt(az)
-                lineTo((s.toFloat() / steps) * w, elToY(el))
+        // Draw Tree (Amber) vs. Building/Wall (Dark Slate) Obstruction Silhouette
+        val steps = 60
+        for (s in 0 until steps) {
+            val rel0 = (s.toDouble() / steps) * 240.0
+            val rel1 = ((s + 1).toDouble() / steps) * 240.0
+            val az0 = if (isNorthernHemisphere) 60.0 + rel0 else (240.0 + rel0) % 360.0
+            val az1 = if (isNorthernHemisphere) 60.0 + rel1 else (240.0 + rel1) % 360.0
+            val azMid = if (isNorthernHemisphere) 60.0 + 0.5 * (rel0 + rel1) else (240.0 + 0.5 * (rel0 + rel1)) % 360.0
+            val el0 = report.effectiveHorizon.elevationAt(az0)
+            val el1 = report.effectiveHorizon.elevationAt(az1)
+            val x0 = (s.toFloat() / steps) * w
+            val x1 = ((s + 1).toFloat() / steps) * w + 0.8f
+            val slicePath = Path().apply {
+                moveTo(x0, h)
+                lineTo(x0, elToY(el0))
+                lineTo(x1, elToY(el1))
+                lineTo(x1, h)
+                close()
             }
-            lineTo(w, h)
-            close()
+            val fillColor = when (report.effectiveHorizon.kindAt(azMid)) {
+                ObstructionKind.TREE -> Color(0xFFB45309).copy(alpha = 0.85f)
+                ObstructionKind.BUILDING, ObstructionKind.NONE -> Color(0xFF1E293B).copy(alpha = 0.85f)
+            }
+            drawPath(slicePath, color = fillColor)
         }
-        drawPath(silhouette, color = Color(0xFF1E293B).copy(alpha = 0.85f))
     }
 }
 

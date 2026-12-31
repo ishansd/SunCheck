@@ -2,6 +2,7 @@ package com.ishansd.suncheck.vision
 
 import androidx.camera.core.ImageProxy
 import com.ishansd.suncheck.solar.HorizonProfile
+import com.ishansd.suncheck.solar.ObstructionKind
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
@@ -25,15 +26,17 @@ data class SkySignature(
  * Result of analyzing a single upright camera frame for sky vs. obstructions.
  * - [horizonYNormalized]: length [SkyHorizonEngine.COLUMNS], each value in [0f..1f] (0 = top, 1 = bottom)
  *   representing the effective horizon boundary for fusing into the 360° HorizonProfile.
- * - [mask2d]: optional compact 2D binary sky mask (1 = sky, 0 = obstruction, 2 = contour edge)
- *   of dimensions [maskWidth] x [maskHeight] produced by the on-device neural segmenter.
+ * - [columnKinds]: optional per-column [ObstructionKind.code] (length [SkyHorizonEngine.COLUMNS]).
+ * - [mask2d]: optional compact 2D semantic sky mask of dimensions [maskWidth] x [maskHeight]:
+ *   `1` = clear sky (green), `3` = trimmable tree/foliage (amber), `0` = building/wall (red), `2` = white contour.
  */
 data class SkyOverlayFrame(
     val horizonYNormalized: FloatArray,
     val clearSkyRatio: Float,
     val mask2d: ByteArray? = null,
     val maskWidth: Int = 0,
-    val maskHeight: Int = 0
+    val maskHeight: Int = 0,
+    val columnKinds: ByteArray? = null
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -42,7 +45,8 @@ data class SkyOverlayFrame(
             clearSkyRatio == other.clearSkyRatio &&
             maskWidth == other.maskWidth &&
             maskHeight == other.maskHeight &&
-            (mask2d?.contentEquals(other.mask2d) ?: (other.mask2d == null))
+            (mask2d?.contentEquals(other.mask2d) ?: (other.mask2d == null)) &&
+            (columnKinds?.contentEquals(other.columnKinds) ?: (other.columnKinds == null))
     }
 
     override fun hashCode(): Int {
@@ -51,6 +55,7 @@ data class SkyOverlayFrame(
         result = 31 * result + maskWidth
         result = 31 * result + maskHeight
         result = 31 * result + (mask2d?.contentHashCode() ?: 0)
+        result = 31 * result + (columnKinds?.contentHashCode() ?: 0)
         return result
     }
 }
@@ -217,6 +222,8 @@ object SkyHorizonEngine {
 
         val newElevs = current.elevationsDeg.copyOf()
         val newMask = current.scannedMask.copyOf()
+        val newKinds = current.obstructionKinds.copyOf()
+        val colKinds = overlay.columnKinds
         val rollRad = Math.toRadians(pose.rollDeg.toDouble())
         val cosR = cos(rollRad)
         val sinR = sin(rollRad)
@@ -251,6 +258,9 @@ object SkyHorizonEngine {
             if (!newMask[bin]) {
                 newElevs[bin] = obsEl
                 newMask[bin] = true
+                if (colKinds != null && colKinds[c] != ObstructionKind.NONE.code) {
+                    newKinds[bin] = colKinds[c]
+                }
             } else {
                 val prev = newElevs[bin]
                 val updated = when {
@@ -259,10 +269,13 @@ object SkyHorizonEngine {
                     else -> prev * 0.65f + obsEl * 0.35f // clear boundary visible -> smooth convergence
                 }
                 newElevs[bin] = updated.coerceIn(0f, 88f)
+                if (colKinds != null && normY < 0.94f && colKinds[c] != ObstructionKind.NONE.code) {
+                    newKinds[bin] = colKinds[c]
+                }
             }
         }
 
-        return HorizonProfile(newElevs, newMask)
+        return HorizonProfile(newElevs, newMask, newKinds)
     }
 
     /**

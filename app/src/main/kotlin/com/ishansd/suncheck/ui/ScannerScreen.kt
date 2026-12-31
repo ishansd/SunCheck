@@ -123,7 +123,7 @@ fun ScannerScreen(
                         val resolutionSelector = ResolutionSelector.Builder()
                             .setResolutionStrategy(
                                 ResolutionStrategy(
-                                    Size(320, 240),
+                                    Size(640, 480),
                                     ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                                 )
                             )
@@ -299,7 +299,7 @@ fun ScannerScreen(
                                         color = LeafGreen.copy(alpha = 0.35f)
                                     ) {
                                         Text(
-                                            text = "AI Sky",
+                                            text = "SegFormer AI",
                                             color = Color(0xFF86EFAC),
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.Bold,
@@ -309,7 +309,11 @@ fun ScannerScreen(
                                 }
                             }
                             Text(
-                                text = "Sweep East → South → West. Green = clear sky, Red = trees, walls & buildings.",
+                                text = if (state.isAiModelReady) {
+                                    "Sweep East → South → West. Green = Sky • Amber = Trees • Red = Buildings/Walls."
+                                } else {
+                                    "Sweep East → South → West. Green = Clear Sky • Red = Trees & Walls."
+                                },
                                 color = Color.White.copy(alpha = 0.82f),
                                 style = MaterialTheme.typography.bodySmall
                             )
@@ -424,9 +428,10 @@ private fun SkyArOverlayCanvas(
         if (mw <= 0 || mh <= 0 || m.size < mw * mh) return@remember null
         val pixels = IntArray(mw * mh) { idx ->
             when (m[idx].toInt()) {
-                2 -> 0xE6FFFFFF.toInt() // crisp white edge contour
+                2 -> 0xE6FFFFFF.toInt() // crisp white sky/obstruction contour
                 1 -> 0x3316A34A          // translucent green clear sky
-                else -> 0x45DC2626       // translucent red obstruction
+                3 -> 0x52F59E0B          // translucent amber trimmable tree/foliage
+                else -> 0x48DC2626       // translucent red building/wall/structure
             }
         }
         Bitmap.createBitmap(pixels, mw, mh, Bitmap.Config.ARGB_8888).asImageBitmap()

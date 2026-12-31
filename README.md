@@ -29,7 +29,7 @@ In Obtainium → **Import/Export** → **Obtainium Import** (or paste URL direct
 ## How to Use on Your Terrace
 
 1. Stand at the terrace spot where you want panels (hold phone at planned panel height) and tap **Start Terrace Scan**.
-2. Slowly turn in a circle (focusing **East → South → West**). An on-device **2.35 MB LiteRT U²-Net sky segmentation model** (Wolosky-Net, 100% offline, zero calibration) automatically traces trees, white parapet walls, water tanks, and hazy distant buildings — Green = clear sky, Red = obstructions.
+2. Slowly turn in a circle (focusing **East → South → West**). An on-device **4.15 MB LiteRT INT8 SegFormer-B0 ADE20K (150-class)** semantic segmentation model (100% offline, zero calibration) cleanly separates **Sky (Green)** from dark storm clouds, **Trimmable Trees/Foliage (Amber)**, and **Buildings/Parapet Walls (Red)**.
 3. *(Optional)* If steel rebar throws off your phone's compass, aim the center reticle at the sun in daytime and tap **Sun Lock** to lock exact True North astronomically.
 4. Tap **See My Solar Score** for your 0–100 score, #1 shadow culprit, interactive **Raise Panel Stand (+0–3 m)** simulator, INR/USD yearly savings, and **Copy PVGIS** export.
 
