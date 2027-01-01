@@ -161,16 +161,25 @@ object SolarAstronomy {
     }
 
     /**
-     * Sky View Factor (0..1) integrated over the 360° horizon profile:
-     * SVF = (1/N) * sum(cos^2(horizon_i)).
+     * Exact 2D hemispherical Sky View Factor (0..1) integrated over the 72x18 sky dome:
+     * Each elevation band [el0, el1] contributes (sin^2(el1) - sin^2(el0)) / 72 when unobstructed.
+     * Accurately reflects both tall walls and overhead balcony roofs/canopies.
      */
     fun skyViewFactor(horizon: HorizonProfile): Double {
-        var sum = 0.0
-        for (e in horizon.elevationsDeg) {
-            val rad = e.toDouble().coerceIn(0.0, 90.0) * DEG2RAD
-            val c = cos(rad)
-            sum += c * c
+        var openWeight = 0.0
+        val azCount = HorizonProfile.BIN_COUNT
+        val elCount = HorizonProfile.ELEV_BINS
+        val elStep = HorizonProfile.ELEV_STEP_DEG
+        for (eb in 0 until elCount) {
+            val s0 = sin(eb * elStep * DEG2RAD)
+            val s1 = sin((eb + 1) * elStep * DEG2RAD)
+            val bandWeight = (s1 * s1 - s0 * s0) / azCount.toDouble()
+            for (ab in 0 until azCount) {
+                if (!horizon.isCellBlocked(ab, eb)) {
+                    openWeight += bandWeight
+                }
+            }
         }
-        return (sum / horizon.elevationsDeg.size).coerceIn(0.05, 1.0)
+        return openWeight.coerceIn(0.02, 1.0)
     }
 }

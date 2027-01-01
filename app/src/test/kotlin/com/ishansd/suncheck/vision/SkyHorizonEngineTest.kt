@@ -80,4 +80,82 @@ class SkyHorizonEngineTest {
         assertTrue("Left column should be BUILDING", frame.columnKinds!![10] == com.ishansd.suncheck.solar.ObstructionKind.BUILDING.code)
         assertTrue("Right column should be TREE", frame.columnKinds!![38] == com.ishansd.suncheck.solar.ObstructionKind.TREE.code)
     }
+
+    @Test
+    fun levelBalconySweepMarksSolidWallsAllTheWayToZenithAndScoresLow() {
+        // Simulate standing on a West-facing balcony holding the phone nearly level (pitch = +5°)
+        // and panning 360°: 260° is solid red apartment wall (0% sky), 100° West (220°..320°) has
+        // railing at bottom, sky in middle, and balcony ceiling at top of camera frame!
+        val w = 64
+        val h = 64
+        val wallClassMap = IntArray(w * h) { 1 } // 100% ADE20K building/wall
+        val wallOverlay = NeuralSkyMaskProcessor.fromAde20kClassMap(wallClassMap, w, h)
+
+        val westOpenClassMap = IntArray(w * h) { idx ->
+            val y = idx / w
+            when {
+                y < 14 -> 1 // balcony ceiling slab at top of camera (~24°..38°)
+                y < 42 -> 2 // open West sky gap in middle
+                else -> 1   // balcony railing / opposite buildings at bottom
+            }
+        }
+        val westOverlay = NeuralSkyMaskProcessor.fromAde20kClassMap(westOpenClassMap, w, h)
+
+        var profile = HorizonProfile.empty()
+        val fov = CameraFov(horizontalDeg = 52f, verticalDeg = 66f)
+
+        // Pan 360° in 20° steps holding phone nearly level (pitch = 5°)
+        for (az in 0 until 360 step 20) {
+            val isWestOpening = az in 230..310
+            val overlay = if (isWestOpening) westOverlay else wallOverlay
+            profile = SkyHorizonEngine.fuseHorizonIntoProfile(
+                current = profile,
+                overlay = overlay,
+                pose = CameraPose(azimuthDeg = az.toFloat(), pitchDeg = 5f, rollDeg = 0f, hasSensor = true),
+                fov = fov
+            )
+        }
+
+        // Solid East/South walls MUST be blocked all the way up to 75° (not capped at ~38°!)
+        assertTrue("East wall at 60° elevation must be blocked", profile.isBlockedAt(90.0, 60.0))
+        assertTrue("South wall at 75° elevation must be blocked", profile.isBlockedAt(180.0, 75.0))
+        // West opening must allow mid-elevation sky (~15°) while STILL blocking the overhead ceiling (~60°)!
+        assertTrue("West opening at 15° elevation should be open sky", !profile.isBlockedAt(270.0, 15.0))
+        assertTrue("West balcony ceiling at 60° elevation must be blocked", profile.isBlockedAt(270.0, 60.0))
+
+        val report = com.ishansd.suncheck.solar.SolarPotentialEngine.evaluate(
+            horizon = profile,
+            location = com.ishansd.suncheck.solar.GeoLocation.BENGALURU,
+            systemSizeKw = 3.0
+        )
+        assertTrue(
+            "Level West-facing balcony sweep must NOT get an inflated score (expected <= 30, got ${report.solarScore})",
+            report.solarScore <= 30
+        )
+    }
+
+    @Test
+    fun dippingCameraBelowCeilingDoesNotEraseObservedOverheadCeiling() {
+        val w = 64
+        val h = 64
+        // Frame 1: tilted up (+25°), sees balcony ceiling across top half (~25°..58°)
+        val ceilingMap = IntArray(w * h) { idx -> if (idx / w < 32) 1 else 2 }
+        val ceilingOverlay = NeuralSkyMaskProcessor.fromAde20kClassMap(ceilingMap, w, h)
+        // Frame 2: dipped down (-5°), sees sky at top of frame (+5°..+28°) below the ceiling
+        val lowSkyMap = IntArray(w * h) { idx -> if (idx / w < 32) 2 else 1 }
+        val lowSkyOverlay = NeuralSkyMaskProcessor.fromAde20kClassMap(lowSkyMap, w, h)
+
+        val fov = CameraFov(horizontalDeg = 52f, verticalDeg = 66f)
+        var profile = HorizonProfile.empty()
+        profile = SkyHorizonEngine.fuseHorizonIntoProfile(
+            profile, ceilingOverlay, CameraPose(270f, 25f, 0f, true), fov
+        )
+        profile = SkyHorizonEngine.fuseHorizonIntoProfile(
+            profile, lowSkyOverlay, CameraPose(270f, -5f, 0f, true), fov
+        )
+
+        assertTrue("Sky gap at 15° should remain open", !profile.isBlockedAt(270.0, 15.0))
+        assertTrue("Observed ceiling at 45° must stay blocked", profile.isBlockedAt(270.0, 45.0))
+        assertTrue("Ceiling continuation at 75° must NOT be overwritten with sky", profile.isBlockedAt(270.0, 75.0))
+    }
 }

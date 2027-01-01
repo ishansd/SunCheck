@@ -75,8 +75,7 @@ object SolarPotentialEngine {
                     val diffusePoa = dhi * tiltFactor
 
                     val idealPoa = directPoa + diffusePoa
-                    val obsElev = effectiveHorizon.elevationAt(sun.azimuthDeg)
-                    val isBlocked = sun.elevationDeg < obsElev
+                    val isBlocked = effectiveHorizon.isBlockedAt(sun.azimuthDeg, sun.elevationDeg)
 
                     // Shaded direct beam drops to 0 (with realistic string-mismatch bypass penalty),
                     // while diffuse sky light scales by Sky View Factor.
@@ -201,11 +200,21 @@ object SolarPotentialEngine {
         var peak = 0.0
         var offset = -20.0
         while (offset <= 20.0) {
-            val e = horizon.elevationAt(centerAz + offset)
+            val az = centerAz + offset
+            val ab = HorizonProfile.azimuthToBin(az)
+            // Check 2D dome first so floor-to-ceiling walls & overhangs report true peak elevation
+            var domePeak = 0.0
+            for (eb in HorizonProfile.ELEV_BINS - 1 downTo 0) {
+                if (horizon.isCellBlocked(ab, eb)) {
+                    domePeak = (eb + 1) * HorizonProfile.ELEV_STEP_DEG
+                    break
+                }
+            }
+            val e = max(domePeak, horizon.elevationAt(az))
             if (e > peak) peak = e
             offset += 5.0
         }
-        return peak.roundToInt()
+        return peak.roundToInt().coerceIn(0, 90)
     }
 
     private fun dominantKindInSector(horizon: HorizonProfile, sector: Int): ObstructionKind {
@@ -215,17 +224,19 @@ object SolarPotentialEngine {
         var offset = -20.0
         while (offset <= 20.0) {
             val az = centerAz + offset
-            val el = horizon.elevationAt(az)
-            when (horizon.kindAt(az)) {
-                ObstructionKind.TREE -> treeWeight += el
-                ObstructionKind.BUILDING -> bldgWeight += el
-                ObstructionKind.NONE -> Unit
+            val ab = HorizonProfile.azimuthToBin(az)
+            for (eb in 0 until HorizonProfile.ELEV_BINS) {
+                when (horizon.cellObstructionKind(ab, eb)) {
+                    ObstructionKind.TREE -> treeWeight += 1.0
+                    ObstructionKind.BUILDING -> bldgWeight += 1.0
+                    ObstructionKind.NONE -> Unit
+                }
             }
             offset += 5.0
         }
         return when {
-            treeWeight > bldgWeight && treeWeight > 10.0 -> ObstructionKind.TREE
-            bldgWeight > 10.0 -> ObstructionKind.BUILDING
+            treeWeight > bldgWeight && treeWeight > 2.0 -> ObstructionKind.TREE
+            bldgWeight > 2.0 -> ObstructionKind.BUILDING
             else -> ObstructionKind.NONE
         }
     }

@@ -205,7 +205,23 @@ fun ResultScreen(
                 ) {
                     MiniStatChip("Summer Sun", "${report.summerSunPercent}%", SunAmberDark)
                     MiniStatChip("Winter Sun", "${report.winterSunPercent}%", SkyBlue)
-                    MiniStatChip("Best Tilt", "${report.optimalTiltDeg}° ${report.optimalFacing}", LeafGreen)
+                    MiniStatChip("Open Sky", "${report.skyViewFactorPercent}%", LeafGreen)
+                }
+
+                if (!state.isDemoScan && state.solarArcCoverage < 0.85f) {
+                    val covPct = (state.solarArcCoverage * 100f).roundToInt()
+                    Surface(
+                        color = Color(0xFFFEF3C7),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Partial scan ($covPct% of East–South–West path). Rescan the full sun arc for best accuracy.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF92400E),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
                 }
             }
         }
@@ -699,34 +715,35 @@ private fun HorizonVsSunChart(
             }
         }
 
+        // Draw full 2D Sky Dome obstructions (captures lower walls/trees AND overhead balcony ceilings!)
+        val azBinsInChart = 48 // 240° / 5° = 48 bins
+        val elBins = HorizonProfile.ELEV_BINS
+        val cellW = w / azBinsInChart.toFloat()
+        val cellH = h / elBins.toFloat()
+
+        for (i in 0 until azBinsInChart) {
+            val azDeg = if (isNorthernHemisphere) 60.0 + i * 5.0 else (240.0 + i * 5.0) % 360.0
+            val ab = HorizonProfile.azimuthToBin(azDeg)
+            val x0 = i * cellW
+            for (eb in 0 until elBins) {
+                if (!report.effectiveHorizon.isCellBlocked(ab, eb)) continue
+                val yTop = h - (eb + 1) * cellH
+                val kind = report.effectiveHorizon.cellObstructionKind(ab, eb)
+                val fillColor = when (kind) {
+                    ObstructionKind.TREE -> Color(0xFFB45309).copy(alpha = 0.82f)
+                    ObstructionKind.BUILDING, ObstructionKind.NONE -> Color(0xFF1E293B).copy(alpha = 0.84f)
+                }
+                drawRect(
+                    color = fillColor,
+                    topLeft = Offset(x0, yTop),
+                    size = Size(cellW + 0.8f, cellH + 0.8f)
+                )
+            }
+        }
+
+        // Draw Summer & Winter Sun Arcs on top so user clearly sees which hours pass behind walls/roofs
         drawSunCurve(report.summerArc, SunGold, dashed = false)
         drawSunCurve(report.winterArc, Color(0xFFEA580C), dashed = true)
-
-        // Draw Tree (Amber) vs. Building/Wall (Dark Slate) Obstruction Silhouette
-        val steps = 60
-        for (s in 0 until steps) {
-            val rel0 = (s.toDouble() / steps) * 240.0
-            val rel1 = ((s + 1).toDouble() / steps) * 240.0
-            val az0 = if (isNorthernHemisphere) 60.0 + rel0 else (240.0 + rel0) % 360.0
-            val az1 = if (isNorthernHemisphere) 60.0 + rel1 else (240.0 + rel1) % 360.0
-            val azMid = if (isNorthernHemisphere) 60.0 + 0.5 * (rel0 + rel1) else (240.0 + 0.5 * (rel0 + rel1)) % 360.0
-            val el0 = report.effectiveHorizon.elevationAt(az0)
-            val el1 = report.effectiveHorizon.elevationAt(az1)
-            val x0 = (s.toFloat() / steps) * w
-            val x1 = ((s + 1).toFloat() / steps) * w + 0.8f
-            val slicePath = Path().apply {
-                moveTo(x0, h)
-                lineTo(x0, elToY(el0))
-                lineTo(x1, elToY(el1))
-                lineTo(x1, h)
-                close()
-            }
-            val fillColor = when (report.effectiveHorizon.kindAt(azMid)) {
-                ObstructionKind.TREE -> Color(0xFFB45309).copy(alpha = 0.85f)
-                ObstructionKind.BUILDING, ObstructionKind.NONE -> Color(0xFF1E293B).copy(alpha = 0.85f)
-            }
-            drawPath(slicePath, color = fillColor)
-        }
     }
 }
 

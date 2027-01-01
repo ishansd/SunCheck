@@ -207,8 +207,18 @@ object SkyHorizonEngine {
     }
 
     /**
-     * Projects screen-space horizon contour points into world (azimuth, elevation) angles
-     * and updates the 72-bin [HorizonProfile] smoothly.
+     * Projects screen-space sky/obstruction observations into the 2D hemispherical sky dome
+     * (72 azimuth x 18 elevation cells = 5° x 5° over 0°..90°).
+     *
+     * When a 2D semantic mask ([SkyOverlayFrame.mask2d]) is present, every pixel votes directly
+     * into its true (azimuth, elevation) dome cell — accurately capturing solid floor-to-ceiling
+     * balcony walls, overhead ceilings/balcony roofs, overhanging tree canopies, and open skies.
+     *
+     * Key physical continuation rule above the top edge of the camera lens:
+     * - If the top edge of a column sees clear SKY, upper unseen cells infer SKY (effortless 10s
+     *   open-terrace sweeps), without ever erasing an explicitly observed overhead ceiling/canopy.
+     * - If the top edge of a column is STILL BLOCKED (tall wall/building/balcony ceiling), upper
+     *   unseen cells infer BLOCKED up to 90° until the user tilts up and actually observes sky!
      */
     fun fuseHorizonIntoProfile(
         current: HorizonProfile,
@@ -217,44 +227,46 @@ object SkyHorizonEngine {
         fov: CameraFov,
         azimuthOffsetDeg: Float = 0f
     ): HorizonProfile {
-        // Only record horizon bins when camera is reasonably aimed near the horizon/sky (not pointed at feet)
-        if (pose.pitchDeg < -20f || pose.pitchDeg > 78f) return current
+        // Record from slight downward tilt all the way up to straight zenith (+90° ceiling/sky)
+        if (pose.pitchDeg < -25f || pose.pitchDeg > 90f) return current
 
+        val mask2d = overlay.mask2d
+        if (mask2d != null && overlay.maskWidth > 0 && overlay.maskHeight > 0 &&
+            mask2d.size >= overlay.maskWidth * overlay.maskHeight
+        ) {
+            return fuse2dMaskIntoSkyDome(current, mask2d, overlay.maskWidth, overlay.maskHeight, pose, fov, azimuthOffsetDeg)
+        }
+
+        // Fallback path for 1D YUV horizon (when neural AI mask is unavailable)
         val newElevs = current.elevationsDeg.copyOf()
         val newMask = current.scannedMask.copyOf()
         val newKinds = current.obstructionKinds.copyOf()
+        val newDome = current.domeCells.copyOf()
         val colKinds = overlay.columnKinds
         val rollRad = Math.toRadians(pose.rollDeg.toDouble())
         val cosR = cos(rollRad)
         val sinR = sin(rollRad)
         val cols = overlay.horizonYNormalized.size
 
-        // Ignore extreme 10% left/right borders to reduce lens distortion
         val startC = cols / 10
         val endC = cols - startC
 
         for (c in startC until endC) {
-            val uNorm = (c + 0.5) / cols.toDouble() - 0.5 // -0.5 (left) .. +0.5 (right)
-            val vNorm = 0.5 - overlay.horizonYNormalized[c].toDouble() // +0.5 (top) .. -0.5 (bottom)
+            val uNorm = (c + 0.5) / cols.toDouble() - 0.5
+            val normY = overlay.horizonYNormalized[c]
+            val vNorm = 0.5 - normY.toDouble()
 
-            // Unroll camera-plane offsets into world horizontal/vertical angular offsets
             val dxDeg = uNorm * fov.horizontalDeg
             val dyDeg = vNorm * fov.verticalDeg
             val worldDeltaAz = dxDeg * cosR - dyDeg * sinR
             val worldDeltaEl = dxDeg * sinR + dyDeg * cosR
 
-            // Account for cos(pitch) horizontal stretch when tilted upward
             val pitchScale = max(0.35, cos(Math.toRadians(pose.pitchDeg.toDouble())))
             val worldAz = ((pose.azimuthDeg + azimuthOffsetDeg + worldDeltaAz / pitchScale) % 360.0 + 360.0) % 360.0
-            val worldEl = (pose.pitchDeg + worldDeltaEl).coerceIn(0.0, 88.0)
+            val worldEl = (pose.pitchDeg + worldDeltaEl).coerceIn(0.0, 90.0)
+            val bin = HorizonProfile.azimuthToBin(worldAz)
 
-            val bin = ((worldAz / HorizonProfile.BIN_STEP_DEG).toInt()) % HorizonProfile.BIN_COUNT
-
-            // If horizon is pinned to bottom of frame (all sky visible), only lower bin if camera actually
-            // sees below the previously recorded elevation; if pinned to top (all blocked), only raise it.
-            val normY = overlay.horizonYNormalized[c]
-            val obsEl = worldEl.toFloat()
-
+            val obsEl = if (normY <= 0.04f) 90f else worldEl.toFloat()
             if (!newMask[bin]) {
                 newElevs[bin] = obsEl
                 newMask[bin] = true
@@ -264,18 +276,167 @@ object SkyHorizonEngine {
             } else {
                 val prev = newElevs[bin]
                 val updated = when {
-                    normY >= 0.96f -> min(prev, obsEl) // all sky -> obstruction cannot be higher than bottom of view
-                    normY <= 0.04f -> max(prev, obsEl) // all blocked -> obstruction is at least top of view
-                    else -> prev * 0.65f + obsEl * 0.35f // clear boundary visible -> smooth convergence
+                    normY >= 0.96f -> min(prev, worldEl.toFloat())
+                    normY <= 0.04f -> max(prev, 90f)
+                    else -> prev * 0.65f + worldEl.toFloat() * 0.35f
                 }
-                newElevs[bin] = updated.coerceIn(0f, 88f)
+                newElevs[bin] = updated.coerceIn(0f, 90f)
                 if (colKinds != null && normY < 0.94f && colKinds[c] != ObstructionKind.NONE.code) {
                     newKinds[bin] = colKinds[c]
                 }
             }
+
+            // Sync 2D dome column from updated 1D horizon
+            val base = bin * HorizonProfile.ELEV_BINS
+            val obsCell = if (newKinds[bin] == ObstructionKind.TREE.code) {
+                HorizonProfile.DOME_TREE
+            } else {
+                HorizonProfile.DOME_BUILDING
+            }
+            for (eb in 0 until HorizonProfile.ELEV_BINS) {
+                val mid = (eb + 0.5) * HorizonProfile.ELEV_STEP_DEG
+                newDome[base + eb] = if (mid < newElevs[bin]) obsCell else HorizonProfile.DOME_SKY
+            }
         }
 
-        return HorizonProfile(newElevs, newMask, newKinds)
+        return HorizonProfile(newElevs, newMask, newKinds, newDome)
+    }
+
+    private fun fuse2dMaskIntoSkyDome(
+        current: HorizonProfile,
+        mask2d: ByteArray,
+        mw: Int,
+        mh: Int,
+        pose: CameraPose,
+        fov: CameraFov,
+        azimuthOffsetDeg: Float
+    ): HorizonProfile {
+        val totalCells = HorizonProfile.BIN_COUNT * HorizonProfile.ELEV_BINS
+        val skyVotes = IntArray(totalCells)
+        val treeVotes = IntArray(totalCells)
+        val bldgVotes = IntArray(totalCells)
+
+        // Track highest elevation band observed in this frame per azimuth bin & whether top saw sky
+        val maxSeenEl = IntArray(HorizonProfile.BIN_COUNT) { -1 }
+        val topSkyVotes = IntArray(HorizonProfile.BIN_COUNT)
+        val topBlockedVotes = IntArray(HorizonProfile.BIN_COUNT)
+
+        val rollRad = Math.toRadians(pose.rollDeg.toDouble())
+        val cosR = cos(rollRad)
+        val sinR = sin(rollRad)
+
+        // Ignore outermost 8% left/right borders to reduce wide-angle edge distortion
+        val xStart = (mw * 0.08f).toInt().coerceAtLeast(1)
+        val xEnd = (mw - xStart).coerceAtLeast(xStart + 1)
+
+        for (oy in 0 until mh) {
+            val vNorm = 0.5 - (oy + 0.5) / mh.toDouble()
+            val dyDeg = vNorm * fov.verticalDeg
+            val rowOff = oy * mw
+
+            for (ox in xStart until xEnd) {
+                var code = mask2d[rowOff + ox].toInt()
+                // Code 2 is the 1px white boundary contour; inherit immediate vertical neighbor class
+                if (code == 2) {
+                    code = if (oy > 0) mask2d[(oy - 1) * mw + ox].toInt() else 0
+                    if (code == 2) continue
+                }
+
+                val uNorm = (ox + 0.5) / mw.toDouble() - 0.5
+                val dxDeg = uNorm * fov.horizontalDeg
+                val worldDeltaAz = dxDeg * cosR - dyDeg * sinR
+                val worldDeltaEl = dxDeg * sinR + dyDeg * cosR
+
+                var worldEl = pose.pitchDeg.toDouble() + worldDeltaEl
+                if (worldEl < 0.0) continue
+
+                var azShift = 0.0
+                if (worldEl > 90.0) {
+                    // Pixel looks past zenith over our head onto the opposite azimuth
+                    worldEl = (180.0 - worldEl).coerceIn(0.0, 89.9)
+                    azShift = 180.0
+                }
+
+                val pitchScale = max(0.30, cos(Math.toRadians(worldEl.coerceIn(0.0, 80.0))))
+                val worldAz = ((pose.azimuthDeg + azimuthOffsetDeg + azShift + worldDeltaAz / pitchScale) % 360.0 + 360.0) % 360.0
+                val azBin = HorizonProfile.azimuthToBin(worldAz)
+                val elBin = (worldEl / HorizonProfile.ELEV_STEP_DEG).toInt().coerceIn(0, HorizonProfile.ELEV_BINS - 1)
+                val cellIdx = azBin * HorizonProfile.ELEV_BINS + elBin
+
+                when (code) {
+                    1 -> skyVotes[cellIdx]++
+                    3 -> treeVotes[cellIdx]++
+                    else -> bldgVotes[cellIdx]++
+                }
+
+                if (elBin > maxSeenEl[azBin]) {
+                    maxSeenEl[azBin] = elBin
+                }
+                // Top 3 rows of the camera frame tell us whether sky or wall/roof extends past the lens top
+                if (oy < 3) {
+                    if (code == 1) topSkyVotes[azBin]++ else topBlockedVotes[azBin]++
+                }
+            }
+        }
+
+        val newDome = current.domeCells.copyOf()
+        val newMask = current.scannedMask.copyOf()
+
+        for (az in 0 until HorizonProfile.BIN_COUNT) {
+            val topEl = maxSeenEl[az]
+            if (topEl < 0) continue
+
+            val base = az * HorizonProfile.ELEV_BINS
+            var touchedAny = false
+
+            for (eb in 0 until HorizonProfile.ELEV_BINS) {
+                val idx = base + eb
+                val s = skyVotes[idx]
+                val t = treeVotes[idx]
+                val b = bldgVotes[idx]
+                val sum = s + t + b
+                if (sum == 0) continue
+
+                touchedAny = true
+                newDome[idx] = when {
+                    s >= t && s >= b -> HorizonProfile.DOME_SKY
+                    t >= b -> HorizonProfile.DOME_TREE
+                    else -> HorizonProfile.DOME_BUILDING
+                }
+            }
+
+            if (!touchedAny) continue
+            newMask[az] = true
+
+            // Determine whether the highest visible edge at this azimuth saw clear SKY or a WALL/ROOF
+            val topCell = newDome[base + topEl]
+            val topIsSky = if (topSkyVotes[az] + topBlockedVotes[az] > 0) {
+                topSkyVotes[az] > topBlockedVotes[az]
+            } else {
+                topCell == HorizonProfile.DOME_SKY
+            }
+
+            // Propagate above the camera's top edge up to 90° zenith WITHOUT crossing explicit ceilings/skies
+            for (eb in (topEl + 1) until HorizonProfile.ELEV_BINS) {
+                val idx = base + eb
+                val prev = newDome[idx]
+                if (topIsSky) {
+                    // Stop if we hit an explicitly observed overhead roof/ceiling/branch!
+                    if (prev == HorizonProfile.DOME_BUILDING || prev == HorizonProfile.DOME_TREE) break
+                    if (prev == HorizonProfile.DOME_UNSEEN || prev == HorizonProfile.DOME_INFERRED_BLOCKED) {
+                        newDome[idx] = HorizonProfile.DOME_INFERRED_SKY
+                    }
+                } else {
+                    // Stop if we hit explicitly observed real sky above this wall!
+                    if (prev == HorizonProfile.DOME_SKY) break
+                    if (prev == HorizonProfile.DOME_UNSEEN || prev == HorizonProfile.DOME_INFERRED_SKY) {
+                        newDome[idx] = HorizonProfile.DOME_INFERRED_BLOCKED
+                    }
+                }
+            }
+        }
+
+        return HorizonProfile.fromDomeCells(newDome, newMask)
     }
 
     /**

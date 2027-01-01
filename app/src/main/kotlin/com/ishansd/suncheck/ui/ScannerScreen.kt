@@ -309,10 +309,13 @@ fun ScannerScreen(
                                 }
                             }
                             Text(
-                                text = if (state.isAiModelReady) {
-                                    "Sweep East → South → West. Green = Sky • Amber = Trees • Red = Buildings/Walls."
-                                } else {
-                                    "Sweep East → South → West. Green = Clear Sky • Red = Trees & Walls."
+                                text = when {
+                                    state.isAiModelReady && (state.overlayFrame?.clearSkyRatio ?: 1f) < 0.05f ->
+                                        "Wall/roof blocks top — tilt up if sky is above, or keep turning."
+                                    state.isAiModelReady ->
+                                        "Sweep East → South → West. Green = Sky • Amber = Trees • Red = Walls/Roofs."
+                                    else ->
+                                        "Sweep East → South → West. Green = Clear Sky • Red = Trees & Walls."
                                 },
                                 color = Color.White.copy(alpha = 0.82f),
                                 style = MaterialTheme.typography.bodySmall
@@ -381,7 +384,7 @@ fun ScannerScreen(
                     }
 
                     val canFinish = (state.isAiModelReady || state.skySignature != null) &&
-                        state.horizon.totalCoverageFraction >= 0.10f
+                        (state.solarArcCoverage >= 0.65f || state.horizon.totalCoverageFraction >= 0.60f)
                     Button(
                         onClick = onFinish,
                         enabled = canFinish,
