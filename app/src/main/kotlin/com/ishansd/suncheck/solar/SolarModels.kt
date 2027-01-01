@@ -19,12 +19,7 @@ data class GeoLocation(
 ) {
     companion object {
         val BENGALURU = GeoLocation(12.9716, 77.5946, "Bengaluru, IN")
-        val MUMBAI = GeoLocation(19.0760, 72.8777, "Mumbai, IN")
         val DELHI = GeoLocation(28.6139, 77.2090, "New Delhi, IN")
-        val PUNE = GeoLocation(18.5204, 73.8567, "Pune, IN")
-        val CHENNAI = GeoLocation(13.0827, 80.2707, "Chennai, IN")
-        val HYDERABAD = GeoLocation(17.3850, 78.4867, "Hyderabad, IN")
-        val PRESETS = listOf(BENGALURU, MUMBAI, DELHI, PUNE, CHENNAI, HYDERABAD)
     }
 }
 

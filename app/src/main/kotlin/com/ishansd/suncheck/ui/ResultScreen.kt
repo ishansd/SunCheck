@@ -127,7 +127,7 @@ fun ResultScreen(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = state.location.label,
+                        text = state.effectiveLocation.label,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -491,7 +491,7 @@ fun ResultScreen(
                 )
                 HorizonVsSunChart(
                     report = report,
-                    latitudeDeg = state.location.latitudeDeg,
+                    latitudeDeg = state.effectiveLocation.latitudeDeg,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(185.dp)

@@ -282,4 +282,35 @@ class SkyHorizonEngineTest {
         )
         assertTrue("Dark wall should not set a Spot-AE sky target", !darkFrame.hasAeMeterTarget)
     }
+
+    @Test
+    fun separableMedian5ErasesThinPigeonNetWhilePreservingBuildingHorizon() {
+        // 32x32 test patch: top half bright sky (220), bottom half dark building (40),
+        // with a 1-2px dark pigeon net grid (every 8px vertically and horizontally) across the sky!
+        val w = 32
+        val h = 32
+        val src = ByteArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val isBuilding = y >= h / 2
+                val isNetString = (x % 8 == 0) || (y % 8 == 0)
+                val v = when {
+                    isBuilding -> 40
+                    isNetString -> 30 // dark pigeon-net string crossing bright sky
+                    else -> 220       // open sky
+                }
+                src[y * w + x] = v.toByte()
+            }
+        }
+        val tmp = ByteArray(w * h)
+        val out = ByteArray(w * h)
+        NeuralSkyMaskProcessor.separableMedian5(src, tmp, out, w, h)
+
+        // Pigeon net string intersections inside sky (e.g. (8,8)) must be completely erased back to 220!
+        val netCrossVal = out[8 * w + 8].toInt() and 0xFF
+        assertTrue("Expected pigeon-net intersection erased to 220, got $netCrossVal", netCrossVal == 220)
+        // Building interior (e.g. (10,24)) must remain sharp dark building (40)!
+        val bldgVal = out[24 * w + 10].toInt() and 0xFF
+        assertTrue("Expected building preserved at 40, got $bldgVal", bldgVal == 40)
+    }
 }

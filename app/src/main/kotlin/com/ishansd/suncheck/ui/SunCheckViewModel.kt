@@ -36,7 +36,7 @@ enum class AppScreen {
 
 data class SunCheckUiState(
     val screen: AppScreen = AppScreen.HOME,
-    val location: GeoLocation = GeoLocation.BENGALURU,
+    val location: GeoLocation? = null,
     val pose: CameraPose = CameraPose(),
     val fov: CameraFov = CameraFov(),
     val azimuthOffsetDeg: Float = 0f,
@@ -56,11 +56,23 @@ data class SunCheckUiState(
     val report: SolarReport? = null,
     val baselineScore: Int? = null
 ) {
+    /**
+     * Live GPS coordinates when locked; falls back to demo coordinates only while previewing
+     * the sample terrace or briefly while waiting for the first GPS fix.
+     */
+    val effectiveLocation: GeoLocation
+        get() = location ?: GeoLocation(
+            latitudeDeg = 12.9716,
+            longitudeDeg = 77.5946,
+            label = if (isDemoScan) "Sample Terrace (12.97°N, 77.59°E)" else "Acquiring GPS…",
+            isLiveGps = false
+        )
+
     val effectiveAzimuthDeg: Float
         get() = ((pose.azimuthDeg + azimuthOffsetDeg) % 360f + 360f) % 360f
 
     val solarArcCoverage: Float
-        get() = horizon.solarArcCoverageFraction(location.latitudeDeg)
+        get() = horizon.solarArcCoverageFraction(effectiveLocation.latitudeDeg)
 }
 
 class SunCheckViewModel : ViewModel() {
@@ -95,14 +107,11 @@ class SunCheckViewModel : ViewModel() {
     fun onLocationUpdated(location: GeoLocation) {
         _uiState.update { state ->
             val updated = state.copy(location = location)
-            if (updated.screen == AppScreen.RESULT) recomputeReport(updated) else updated
-        }
-    }
-
-    fun selectPresetLocation(preset: GeoLocation) {
-        _uiState.update { state ->
-            val updated = state.copy(location = preset)
-            if (updated.screen == AppScreen.RESULT) recomputeReport(updated) else updated
+            if (updated.screen == AppScreen.RESULT || updated.screen == AppScreen.PANORAMA) {
+                recomputeReport(updated)
+            } else {
+                updated
+            }
         }
     }
 
@@ -166,9 +175,10 @@ class SunCheckViewModel : ViewModel() {
      */
     fun calibrateCompassOnSun(nowMillis: Long = System.currentTimeMillis()): Boolean {
         val state = _uiState.value
+        val loc = state.effectiveLocation
         val sun = SolarAstronomy.sunPositionAtUtc(
-            state.location.latitudeDeg,
-            state.location.longitudeDeg,
+            loc.latitudeDeg,
+            loc.longitudeDeg,
             nowMillis
         )
         if (sun.elevationDeg < 2.0) return false
@@ -203,9 +213,10 @@ class SunCheckViewModel : ViewModel() {
         lastFrameAnalyzeMs = now
 
         val overlay: SkyOverlayFrame = if (aiSeg != null) {
+            val loc = state.effectiveLocation
             val currentSun = SolarAstronomy.sunPositionAtUtc(
-                state.location.latitudeDeg,
-                state.location.longitudeDeg,
+                loc.latitudeDeg,
+                loc.longitudeDeg,
                 now
             )
             aiSeg.segment(
@@ -277,7 +288,7 @@ class SunCheckViewModel : ViewModel() {
         _uiState.update { state ->
             val baseReport = SolarPotentialEngine.evaluate(
                 horizon = state.horizon,
-                location = state.location,
+                location = state.effectiveLocation,
                 systemSizeKw = state.systemSizeKw,
                 currency = state.currency,
                 standRaiseMeters = 0.0,
@@ -307,7 +318,7 @@ class SunCheckViewModel : ViewModel() {
         _uiState.update { state ->
             val baseReport = SolarPotentialEngine.evaluate(
                 horizon = demoHorizon,
-                location = state.location,
+                location = state.effectiveLocation,
                 systemSizeKw = state.systemSizeKw,
                 currency = state.currency,
                 standRaiseMeters = 0.0,
@@ -357,7 +368,7 @@ class SunCheckViewModel : ViewModel() {
     private fun recomputeReport(state: SunCheckUiState): SunCheckUiState {
         val report = SolarPotentialEngine.evaluate(
             horizon = state.horizon,
-            location = state.location,
+            location = state.effectiveLocation,
             systemSizeKw = state.systemSizeKw,
             currency = state.currency,
             standRaiseMeters = state.standRaiseMeters.toDouble(),

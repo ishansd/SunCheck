@@ -224,11 +224,11 @@ fun ScannerScreen(
         }
     }
 
-    val summerArc = remember(state.location.latitudeDeg) {
-        SolarAstronomy.daySunArc(state.location.latitudeDeg, 172, stepMinutes = 30)
+    val summerArc = remember(state.effectiveLocation.latitudeDeg) {
+        SolarAstronomy.daySunArc(state.effectiveLocation.latitudeDeg, 172, stepMinutes = 30)
     }
-    val winterArc = remember(state.location.latitudeDeg) {
-        SolarAstronomy.daySunArc(state.location.latitudeDeg, 355, stepMinutes = 30)
+    val winterArc = remember(state.effectiveLocation.latitudeDeg) {
+        SolarAstronomy.daySunArc(state.effectiveLocation.latitudeDeg, 355, stepMinutes = 30)
     }
 
     DisposableEffect(Unit) {

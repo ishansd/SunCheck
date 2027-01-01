@@ -89,14 +89,14 @@ fun PanoramaScreen(
     var showAiMask by remember { mutableStateOf(true) }
     var showSunPaths by remember { mutableStateOf(true) }
 
-    val summerArc = remember(state.location.latitudeDeg) {
-        SolarAstronomy.daySunArcWithHours(state.location.latitudeDeg, 172, stepMinutes = 15)
+    val summerArc = remember(state.effectiveLocation.latitudeDeg) {
+        SolarAstronomy.daySunArcWithHours(state.effectiveLocation.latitudeDeg, 172, stepMinutes = 15)
     }
-    val equinoxArc = remember(state.location.latitudeDeg) {
-        SolarAstronomy.daySunArcWithHours(state.location.latitudeDeg, 80, stepMinutes = 15)
+    val equinoxArc = remember(state.effectiveLocation.latitudeDeg) {
+        SolarAstronomy.daySunArcWithHours(state.effectiveLocation.latitudeDeg, 80, stepMinutes = 15)
     }
-    val winterArc = remember(state.location.latitudeDeg) {
-        SolarAstronomy.daySunArcWithHours(state.location.latitudeDeg, 355, stepMinutes = 15)
+    val winterArc = remember(state.effectiveLocation.latitudeDeg) {
+        SolarAstronomy.daySunArcWithHours(state.effectiveLocation.latitudeDeg, 355, stepMinutes = 15)
     }
 
     Column(
@@ -131,7 +131,7 @@ fun PanoramaScreen(
                     )
                     Text(
                         text = if (hasPhotos) {
-                            "Stitched camera sky dome • ${state.location.label}"
+                            "Stitched camera sky dome • ${state.effectiveLocation.label}"
                         } else {
                             "Demo sky dome • Scan live to stitch your photos"
                         },

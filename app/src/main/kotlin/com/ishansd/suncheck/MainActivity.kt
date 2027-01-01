@@ -66,6 +66,14 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
         )
     }
 
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val locOk = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (locOk) hasLocationPermission = true
+    }
+
     val scanPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
@@ -73,23 +81,39 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
         val locOk = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-            results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+            results[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
+            hasLocationPermission
         if (locOk) hasLocationPermission = true
 
-        if (cameraOk) {
+        if (cameraOk && locOk) {
             vm.startLiveScan()
-        } else {
+        } else if (!cameraOk) {
             Toast.makeText(
                 context,
                 "Camera permission is needed to scan your terrace sky.",
+                Toast.LENGTH_LONG
+            ).show()
+        } else {
+            Toast.makeText(
+                context,
+                "GPS location permission is required to calculate accurate sun paths for your city.",
                 Toast.LENGTH_LONG
             ).show()
         }
     }
 
     // Load on-device Apache-2.0 PP-MobileSeg-Base sky-segmentation model once in the background
+    // and request GPS permission up front so device GPS locks automatically before scanning.
     LaunchedEffect(Unit) {
         vm.initAiSegmenter(context.applicationContext)
+        if (!hasLocationPermission) {
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
+        }
     }
 
     // Stream GPS updates once permitted
@@ -105,7 +129,7 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
     LaunchedEffect(state.screen) {
         if (state.screen == AppScreen.SCANNER) {
             vm.onCameraFovDetected(orientationTracker.queryBackCameraPortraitFov())
-            orientationTracker.orientationUpdates { vm.uiState.value.location }.collect { pose ->
+            orientationTracker.orientationUpdates { vm.uiState.value.effectiveLocation }.collect { pose ->
                 vm.onPoseUpdated(pose)
             }
         }
@@ -114,6 +138,15 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
     when (state.screen) {
         AppScreen.HOME -> HomeScreen(
             location = state.location,
+            hasLocationPermission = hasLocationPermission,
+            onRequestLocationPermission = {
+                locationPermissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    )
+                )
+            },
             onStartScan = {
                 val cameraOk = ContextCompat.checkSelfPermission(
                     context,
@@ -131,8 +164,7 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
                     )
                 }
             },
-            onTryDemo = vm::launchDemoTerrace,
-            onSelectPreset = vm::selectPresetLocation
+            onTryDemo = vm::launchDemoTerrace
         )
 
         AppScreen.SCANNER -> ScannerScreen(
@@ -166,7 +198,7 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
                     context,
                     Manifest.permission.CAMERA
                 ) == PackageManager.PERMISSION_GRANTED
-                if (cameraOk) {
+                if (cameraOk && hasLocationPermission) {
                     vm.startLiveScan()
                 } else {
                     scanPermissionLauncher.launch(

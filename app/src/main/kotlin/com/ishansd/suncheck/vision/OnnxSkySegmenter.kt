@@ -42,6 +42,72 @@ object NeuralSkyMaskProcessor {
     fun isSkyClass(classId: Int): Boolean = classId == ADE_CLASS_SKY
 
     /**
+     * Exact branch-minimal 5-element median (verified across all 5! permutations).
+     * Used in a separable H5 -> V5 pass to erase thin 1-2 px balcony pigeon nets,
+     * mosquito meshes, and overhead wires before semantic segmentation without blurring edges.
+     */
+    fun median5(a0: Int, b0: Int, c: Int, d0: Int, e0: Int): Int {
+        var a = a0
+        var b = b0
+        var d = d0
+        var e = e0
+        if (a > b) {
+            val t = a; a = b; b = t
+        }
+        if (d > e) {
+            val t = d; d = e; e = t
+        }
+        if (a > d) {
+            val t1 = a; a = d; d = t1
+            val t2 = b; b = e; e = t2
+        }
+        return if (c > b) {
+            if (b > d) min(b, e) else min(c, d)
+        } else {
+            if (c > d) min(c, e) else min(b, d)
+        }
+    }
+
+    /**
+     * Runs a separable 5-tap median (horizontal then vertical) on a single [width] x [height]
+     * unsigned byte channel, writing the filtered unsigned bytes into [out].
+     */
+    fun separableMedian5(src: ByteArray, tmp: ByteArray, out: ByteArray, width: Int, height: Int) {
+        for (y in 0 until height) {
+            val row = y * width
+            for (x in 0 until width) {
+                val xm2 = max(0, x - 2)
+                val xm1 = max(0, x - 1)
+                val xp1 = min(width - 1, x + 1)
+                val xp2 = min(width - 1, x + 2)
+                tmp[row + x] = median5(
+                    src[row + xm2].toInt() and 0xFF,
+                    src[row + xm1].toInt() and 0xFF,
+                    src[row + x].toInt() and 0xFF,
+                    src[row + xp1].toInt() and 0xFF,
+                    src[row + xp2].toInt() and 0xFF
+                ).toByte()
+            }
+        }
+        for (y in 0 until height) {
+            val ym2 = max(0, y - 2) * width
+            val ym1 = max(0, y - 1) * width
+            val y0 = y * width
+            val yp1 = min(height - 1, y + 1) * width
+            val yp2 = min(height - 1, y + 2) * width
+            for (x in 0 until width) {
+                out[y0 + x] = median5(
+                    tmp[ym2 + x].toInt() and 0xFF,
+                    tmp[ym1 + x].toInt() and 0xFF,
+                    tmp[y0 + x].toInt() and 0xFF,
+                    tmp[yp1 + x].toInt() and 0xFF,
+                    tmp[yp2 + x].toInt() and 0xFF
+                ).toByte()
+            }
+        }
+    }
+
+    /**
      * Builds a [SkyOverlayFrame] directly from an ADE20K class-ID grid of dimensions [width] x [height].
      *
      * Optional per-cell average RGB arrays ([cellR], [cellG], [cellB], length 64x64) and optional
@@ -300,6 +366,12 @@ class OnnxSkySegmenter private constructor(
         .asFloatBuffer()
 
     private val inputShape = longArrayOf(1L, 3L, IN_H.toLong(), IN_W.toLong())
+    private val rawR = ByteArray(IN_W * IN_H)
+    private val rawG = ByteArray(IN_W * IN_H)
+    private val rawB = ByteArray(IN_W * IN_H)
+    private val tmpR = ByteArray(IN_W * IN_H)
+    private val tmpG = ByteArray(IN_W * IN_H)
+    private val tmpB = ByteArray(IN_W * IN_H)
     private val classMap = IntArray(OUT_W * OUT_H)
     private val cellSumR = IntArray(OUT_W * OUT_H)
     private val cellSumG = IntArray(OUT_W * OUT_H)
@@ -395,8 +467,9 @@ class OnnxSkySegmenter private constructor(
     }
 
     /**
-     * Converts CameraX YUV_420_888 directly into upright ImageNet-normalized NCHW FLOAT32 [1, 3, 512, 512]
-     * without allocating intermediate Bitmaps.
+     * Converts CameraX YUV_420_888 directly into upright RGB, applies a zero-allocation
+     * separable 5-tap median filter (removing thin 1-2 px balcony pigeon nets / mesh / wires
+     * without blurring building or tree edges), and writes ImageNet-normalized NCHW FLOAT32.
      */
     private fun fillNormalizedNchwFromImageProxy(image: ImageProxy) {
         val yPlane = image.planes[0]
@@ -426,14 +499,10 @@ class OnnxSkySegmenter private constructor(
         val biasG = MEAN_G / STD_G
         val biasB = MEAN_B / STD_B
 
-        cellSumR.fill(0)
-        cellSumG.fill(0)
-        cellSumB.fill(0)
-
+        // Pass 1: Extract upright 512x512 RGB bytes
         for (r in 0 until IN_H) {
             val vFrac = (r + 0.5f) / IN_H.toFloat()
             val rowOff = r * IN_W
-            val cellRowOff = (r shr 3) * OUT_W
             for (c in 0 until IN_W) {
                 val uFrac = (c + 0.5f) / IN_W.toFloat()
 
@@ -467,16 +536,88 @@ class OnnxSkySegmenter private constructor(
                 val uVal = (uBuf.get(uvy * uRowStride + uvx * uPixStride).toInt() and 0xFF) - 128f
                 val vVal = (vBuf.get(uvy * vRowStride + uvx * vPixStride).toInt() and 0xFF) - 128f
 
-                val red = (yVal + 1.402f * vVal).coerceIn(0f, 255f)
-                val green = (yVal - 0.344136f * uVal - 0.714136f * vVal).coerceIn(0f, 255f)
-                val blue = (yVal + 1.772f * uVal).coerceIn(0f, 255f)
+                val off = rowOff + c
+                rawR[off] = (yVal + 1.402f * vVal).toInt().coerceIn(0, 255).toByte()
+                rawG[off] = (yVal - 0.344136f * uVal - 0.714136f * vVal).toInt().coerceIn(0, 255).toByte()
+                rawB[off] = (yVal + 1.772f * uVal).toInt().coerceIn(0, 255).toByte()
+            }
+        }
+
+        // Pass 2: Horizontal 5-tap median (erases vertical pigeon-net strings & wires)
+        for (r in 0 until IN_H) {
+            val rowOff = r * IN_W
+            for (c in 0 until IN_W) {
+                val cm2 = max(0, c - 2)
+                val cm1 = max(0, c - 1)
+                val cp1 = min(IN_W - 1, c + 1)
+                val cp2 = min(IN_W - 1, c + 2)
+                val idx = rowOff + c
+                tmpR[idx] = NeuralSkyMaskProcessor.median5(
+                    rawR[rowOff + cm2].toInt() and 0xFF,
+                    rawR[rowOff + cm1].toInt() and 0xFF,
+                    rawR[idx].toInt() and 0xFF,
+                    rawR[rowOff + cp1].toInt() and 0xFF,
+                    rawR[rowOff + cp2].toInt() and 0xFF
+                ).toByte()
+                tmpG[idx] = NeuralSkyMaskProcessor.median5(
+                    rawG[rowOff + cm2].toInt() and 0xFF,
+                    rawG[rowOff + cm1].toInt() and 0xFF,
+                    rawG[idx].toInt() and 0xFF,
+                    rawG[rowOff + cp1].toInt() and 0xFF,
+                    rawG[rowOff + cp2].toInt() and 0xFF
+                ).toByte()
+                tmpB[idx] = NeuralSkyMaskProcessor.median5(
+                    rawB[rowOff + cm2].toInt() and 0xFF,
+                    rawB[rowOff + cm1].toInt() and 0xFF,
+                    rawB[idx].toInt() and 0xFF,
+                    rawB[rowOff + cp1].toInt() and 0xFF,
+                    rawB[rowOff + cp2].toInt() and 0xFF
+                ).toByte()
+            }
+        }
+
+        // Pass 3: Vertical 5-tap median (erases horizontal net strings) + write NCHW FloatBuffer + 64x64 avg RGB
+        cellSumR.fill(0)
+        cellSumG.fill(0)
+        cellSumB.fill(0)
+
+        for (r in 0 until IN_H) {
+            val rm2 = max(0, r - 2) * IN_W
+            val rm1 = max(0, r - 1) * IN_W
+            val r0 = r * IN_W
+            val rp1 = min(IN_H - 1, r + 1) * IN_W
+            val rp2 = min(IN_H - 1, r + 2) * IN_W
+            val cellRowOff = (r shr 3) * OUT_W
+
+            for (c in 0 until IN_W) {
+                val red = NeuralSkyMaskProcessor.median5(
+                    tmpR[rm2 + c].toInt() and 0xFF,
+                    tmpR[rm1 + c].toInt() and 0xFF,
+                    tmpR[r0 + c].toInt() and 0xFF,
+                    tmpR[rp1 + c].toInt() and 0xFF,
+                    tmpR[rp2 + c].toInt() and 0xFF
+                )
+                val green = NeuralSkyMaskProcessor.median5(
+                    tmpG[rm2 + c].toInt() and 0xFF,
+                    tmpG[rm1 + c].toInt() and 0xFF,
+                    tmpG[r0 + c].toInt() and 0xFF,
+                    tmpG[rp1 + c].toInt() and 0xFF,
+                    tmpG[rp2 + c].toInt() and 0xFF
+                )
+                val blue = NeuralSkyMaskProcessor.median5(
+                    tmpB[rm2 + c].toInt() and 0xFF,
+                    tmpB[rm1 + c].toInt() and 0xFF,
+                    tmpB[r0 + c].toInt() and 0xFF,
+                    tmpB[rp1 + c].toInt() and 0xFF,
+                    tmpB[rp2 + c].toInt() and 0xFF
+                )
 
                 val cellIdx = cellRowOff + (c shr 3)
-                cellSumR[cellIdx] += red.toInt()
-                cellSumG[cellIdx] += green.toInt()
-                cellSumB[cellIdx] += blue.toInt()
+                cellSumR[cellIdx] += red
+                cellSumG[cellIdx] += green
+                cellSumB[cellIdx] += blue
 
-                val off = rowOff + c
+                val off = r0 + c
                 inputFloatBuffer.put(off, red * invR - biasR)
                 inputFloatBuffer.put(planeSize + off, green * invG - biasG)
                 inputFloatBuffer.put(2 * planeSize + off, blue * invB - biasB)

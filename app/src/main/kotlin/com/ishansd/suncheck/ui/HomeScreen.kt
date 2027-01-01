@@ -4,8 +4,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,24 +22,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Explore
-import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.GpsFixed
+import androidx.compose.material.icons.rounded.GpsNotFixed
 import androidx.compose.material.icons.rounded.Park
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,16 +52,14 @@ import com.ishansd.suncheck.ui.theme.SunAmber
 import com.ishansd.suncheck.ui.theme.SunAmberDark
 import com.ishansd.suncheck.ui.theme.SunCheckTheme
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
-    location: GeoLocation,
+    location: GeoLocation?,
+    hasLocationPermission: Boolean,
+    onRequestLocationPermission: () -> Unit,
     onStartScan: () -> Unit,
-    onTryDemo: () -> Unit,
-    onSelectPreset: (GeoLocation) -> Unit
+    onTryDemo: () -> Unit
 ) {
-    var showCityPicker by remember { mutableStateOf(false) }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -141,11 +133,18 @@ fun HomeScreen(
             }
         }
 
-        // GPS Pill + Optional City Picker
+        // Live GPS Status Pill (Always uses device GPS — works in any city worldwide)
+        val isLocked = location != null && location.isLiveGps
         Surface(
-            onClick = { showCityPicker = !showCityPicker },
+            onClick = {
+                if (!hasLocationPermission) onRequestLocationPermission()
+            },
             shape = RoundedCornerShape(14.dp),
-            color = if (location.isLiveGps) Color(0xFFDCFCE7) else Color(0xFFE0F2FE)
+            color = when {
+                isLocked -> Color(0xFFDCFCE7)
+                hasLocationPermission -> Color(0xFFE0F2FE)
+                else -> Color(0xFFFEF3C7)
+            }
         ) {
             Row(
                 modifier = Modifier
@@ -156,55 +155,52 @@ fun HomeScreen(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.LocationOn,
+                        imageVector = if (isLocked) Icons.Rounded.GpsFixed else Icons.Rounded.GpsNotFixed,
                         contentDescription = null,
-                        tint = if (location.isLiveGps) LeafGreen else SkyBlue,
+                        tint = when {
+                            isLocked -> LeafGreen
+                            hasLocationPermission -> SkyBlue
+                            else -> SunAmberDark
+                        },
                         modifier = Modifier.size(20.dp)
                     )
                     Column {
                         Text(
-                            text = if (location.isLiveGps) "Live GPS Locked" else "Location (Tap to change)",
+                            text = when {
+                                isLocked -> "Live GPS Locked"
+                                hasLocationPermission -> "Locking onto GPS…"
+                                else -> "GPS Permission Needed"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = location.label,
+                            text = when {
+                                isLocked -> location!!.label
+                                hasLocationPermission -> "Finding your exact coordinates for sun angles"
+                                else -> "Tap to enable GPS (works in any city)"
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
-                Text(
-                    text = if (showCityPicker) "Hide" else "Change",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = SkyBlue,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        }
-
-        if (showCityPicker) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                GeoLocation.PRESETS.forEach { preset ->
-                    FilterChip(
-                        selected = location.label == preset.label,
-                        onClick = {
-                            onSelectPreset(preset)
-                            showCityPicker = false
-                        },
-                        label = { Text(preset.label) }
+                if (!hasLocationPermission) {
+                    Text(
+                        text = "Enable",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = SunAmberDark,
+                        fontWeight = FontWeight.Bold
                     )
                 }
             }
         }
 
-        // Dead-Simple 3-Step Visual Guide
+        // Dead-Simple Visual Guide
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
                 text = "How it works",
@@ -217,14 +213,14 @@ fun HomeScreen(
                 icon = Icons.Rounded.Explore,
                 tint = SkyBlue,
                 title = "Turn slowly around your terrace",
-                subtitle = "On-device AI automatically traces trees, white walls, water tanks & distant buildings (works sunny or cloudy)."
+                subtitle = "On-device AI traces trees, walls, water tanks & distant buildings (even through balcony pigeon nets)."
             )
             StepRow(
                 stepNumber = "2",
                 icon = Icons.Rounded.CheckCircle,
                 tint = LeafGreen,
-                title = "Get your Solar Score & savings",
-                subtitle = "See which tree blocks winter sun + test raising the panel stand."
+                title = "Get your Solar Score & 360° Sky Dome",
+                subtitle = "See exact hours of shade + test raising the panel stand."
             )
         }
 
@@ -314,10 +310,11 @@ private fun StepRow(
 private fun HomeScreenPreview() {
     SunCheckTheme {
         HomeScreen(
-            location = GeoLocation.BENGALURU,
+            location = GeoLocation(12.9716, 77.5946, "GPS (12.972°N, 77.595°E)", isLiveGps = true),
+            hasLocationPermission = true,
+            onRequestLocationPermission = {},
             onStartScan = {},
-            onTryDemo = {},
-            onSelectPreset = {}
+            onTryDemo = {}
         )
     }
 }
