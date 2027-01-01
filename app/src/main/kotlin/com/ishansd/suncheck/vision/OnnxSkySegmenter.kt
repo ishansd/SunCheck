@@ -223,6 +223,48 @@ object NeuralSkyMaskProcessor {
             max(min(a, b), min(max(a, b), d))
         }
 
+        // Compute brightest sky/highlight centroid in upright normalized [0..1] coordinates
+        // so CameraX hardware Spot-AE meters the bright sky instead of dark balcony walls!
+        var aeMeterX = -1f
+        var aeMeterY = -1f
+        if (hasRgb) {
+            var peakLuma = 0
+            val yLimit = (OVERLAY_H * 0.80f).toInt()
+            val xMargin = (OVERLAY_W * 0.08f).toInt()
+            for (oy in 2 until yLimit) {
+                val rowOff = oy * OVERLAY_W
+                for (ox in xMargin until (OVERLAY_W - xMargin)) {
+                    val idx = rowOff + ox
+                    if (isSky[idx] || luma[idx] >= 225) {
+                        if (luma[idx] > peakLuma) peakLuma = luma[idx]
+                    }
+                }
+            }
+            if (peakLuma >= 185) {
+                val threshold = max(185, peakLuma - 18)
+                var sumX = 0.0
+                var sumY = 0.0
+                var weightSum = 0.0
+                for (oy in 2 until yLimit) {
+                    val rowOff = oy * OVERLAY_W
+                    for (ox in xMargin until (OVERLAY_W - xMargin)) {
+                        val idx = rowOff + ox
+                        val yVal = luma[idx]
+                        if (yVal >= threshold && (isSky[idx] || yVal >= 230)) {
+                            val w = (yVal - threshold + 1).toDouble()
+                            sumX += ((ox + 0.5) / OVERLAY_W) * w
+                            sumY += ((oy + 0.5) / OVERLAY_H) * w
+                            weightSum += w
+                        }
+                    }
+                }
+                if (weightSum > 0.0) {
+                    aeMeterX = (sumX / weightSum).toFloat().coerceIn(0.10f, 0.90f)
+                    aeMeterY = (sumY / weightSum).toFloat().coerceIn(0.08f, 0.78f)
+                }
+            }
+        }
+
         return SkyOverlayFrame(
             horizonYNormalized = smoothed,
             clearSkyRatio = (skyPixels.toFloat() / total).coerceIn(0f, 1f),
@@ -230,7 +272,9 @@ object NeuralSkyMaskProcessor {
             maskWidth = OVERLAY_W,
             maskHeight = OVERLAY_H,
             columnKinds = colKinds,
-            glareRatio = (clippedGlareCells.toFloat() / total).coerceIn(0f, 1f)
+            glareRatio = (clippedGlareCells.toFloat() / total).coerceIn(0f, 1f),
+            aeMeterX = aeMeterX,
+            aeMeterY = aeMeterY
         )
     }
 }

@@ -1,9 +1,12 @@
 package com.ishansd.suncheck.ui
 
 import android.graphics.Bitmap
+import android.util.Log
 import android.util.Size
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraState
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview as CameraPreview
@@ -13,6 +16,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,7 +34,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.WbSunny
@@ -60,6 +63,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -67,6 +71,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ishansd.suncheck.solar.HorizonProfile
 import com.ishansd.suncheck.solar.SolarAstronomy
@@ -79,7 +84,9 @@ import com.ishansd.suncheck.vision.CameraFov
 import com.ishansd.suncheck.vision.CameraPose
 import com.ishansd.suncheck.vision.SkyOverlayFrame
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -90,7 +97,6 @@ fun ScannerScreen(
     onManualSkyCalibrate: () -> Unit,
     onCalibrateOnSun: () -> Unit,
     onSensitivityChange: (Float) -> Unit,
-    onCycleExposure: () -> Unit,
     onReset: () -> Unit,
     onFinish: () -> Unit,
     onBack: () -> Unit
@@ -99,18 +105,120 @@ fun ScannerScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
+    var boundPreviewView by remember { mutableStateOf<PreviewView?>(null) }
+    var isCameraOpen by remember { mutableStateOf(false) }
 
-    // Apply hardware CameraX exposure compensation (Anti-Glare -1.5 / -2.5 EV prevents sky white-out)
-    LaunchedEffect(boundCamera, state.exposureEv) {
+    // Wait for Camera2 capture session to actually OPEN before issuing AE controls (avoids silent drops)
+    DisposableEffect(boundCamera, lifecycleOwner) {
+        val cam = boundCamera
+        if (cam == null) {
+            isCameraOpen = false
+            onDispose {}
+        } else {
+            val observer = Observer<CameraState> { cs ->
+                isCameraOpen = (cs.type == CameraState.Type.OPEN)
+            }
+            cam.cameraInfo.cameraState.observe(lifecycleOwner, observer)
+            onDispose {
+                cam.cameraInfo.cameraState.removeObserver(observer)
+            }
+        }
+    }
+
+    // Automatic highlight Spot-AE (FLAG_AE only, never pumps AF) + adaptive EV compensation.
+    // Meters directly on the brightest sky patch instead of dark balcony walls, dropping shutter speed
+    // 5-6 stops automatically with zero manual camera controls for the user.
+    val aeState = remember {
+        object {
+            var lastMeterMs: Long = 0L
+            var manualOverrideUntilMs: Long = 0L
+            var lastMeterX: Float = -1f
+            var lastMeterY: Float = -1f
+            var spotAeActive: Boolean = false
+            var darkSinceMs: Long = 0L
+            var lastEvIndex: Int = Int.MIN_VALUE
+            var lastEvChangeMs: Long = 0L
+        }
+    }
+
+    LaunchedEffect(isCameraOpen, state.overlayFrame) {
+        if (!isCameraOpen) return@LaunchedEffect
         val cam = boundCamera ?: return@LaunchedEffect
-        runCatching {
-            val expState = cam.cameraInfo.exposureState
-            if (expState.isExposureCompensationSupported) {
-                val step = expState.exposureCompensationStep.toFloat()
-                if (step > 0f) {
-                    val range = expState.exposureCompensationRange
-                    val idx = (state.exposureEv / step).roundToInt().coerceIn(range.lower, range.upper)
-                    cam.cameraControl.setExposureCompensationIndex(idx)
+        val pv = boundPreviewView ?: return@LaunchedEffect
+        val overlay = state.overlayFrame ?: return@LaunchedEffect
+        if (pv.width <= 0 || pv.height <= 0) return@LaunchedEffect
+
+        val now = System.currentTimeMillis()
+        val mainExec = ContextCompat.getMainExecutor(context)
+
+        // 1. Hardware Spot-AE metering targeted at the brightest sky/glare region
+        if (now >= aeState.manualOverrideUntilMs) {
+            if (overlay.hasAeMeterTarget) {
+                aeState.darkSinceMs = 0L
+                val moved = if (aeState.lastMeterX < 0f) {
+                    1f
+                } else {
+                    hypot(overlay.aeMeterX - aeState.lastMeterX, overlay.aeMeterY - aeState.lastMeterY)
+                }
+                val due = (now - aeState.lastMeterMs) >= 750L
+                val shouldUpdate = due && (!aeState.spotAeActive || moved >= 0.13f || overlay.glareRatio >= 0.08f)
+                if (shouldUpdate) {
+                    aeState.lastMeterMs = now
+                    aeState.lastMeterX = overlay.aeMeterX
+                    aeState.lastMeterY = overlay.aeMeterY
+                    aeState.spotAeActive = true
+                    runCatching {
+                        val pt = pv.meteringPointFactory.createPoint(
+                            overlay.aeMeterX * pv.width,
+                            overlay.aeMeterY * pv.height,
+                            0.14f
+                        )
+                        val action = FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AE)
+                            .disableAutoCancel()
+                            .build()
+                        val future = cam.cameraControl.startFocusAndMetering(action)
+                        future.addListener({
+                            runCatching { future.get() }.onFailure { err ->
+                                Log.d("SunCheckAE", "Spot-AE skipped: ${err.message}")
+                            }
+                        }, mainExec)
+                    }
+                }
+            } else {
+                // Facing solid dark wall with no bright sky: restore full-frame AE after 1.5s
+                if (aeState.darkSinceMs == 0L) aeState.darkSinceMs = now
+                if (aeState.spotAeActive && (now - aeState.darkSinceMs) >= 1500L) {
+                    aeState.spotAeActive = false
+                    aeState.lastMeterX = -1f
+                    aeState.lastMeterY = -1f
+                    runCatching { cam.cameraControl.cancelFocusAndMetering() }
+                }
+            }
+        }
+
+        // 2. Smooth adaptive EV bias (-2.0 EV heavy glare -> -1.2 EV moderate glare -> -0.7 EV bright sky -> 0 EV dark)
+        val expState = cam.cameraInfo.exposureState
+        if (expState.isExposureCompensationSupported && (now - aeState.lastEvChangeMs) >= 850L) {
+            val step = expState.exposureCompensationStep.toFloat()
+            if (step > 0f) {
+                val targetEv = when {
+                    overlay.glareRatio >= 0.12f -> -2.0f
+                    overlay.glareRatio >= 0.04f -> -1.2f
+                    overlay.hasAeMeterTarget -> -0.7f
+                    else -> 0.0f
+                }
+                val range = expState.exposureCompensationRange
+                val targetIdx = (targetEv / step).roundToInt().coerceIn(range.lower, range.upper)
+                val minDeltaIdx = (0.4f / step).roundToInt().coerceAtLeast(1)
+                if (aeState.lastEvIndex == Int.MIN_VALUE || abs(targetIdx - aeState.lastEvIndex) >= minDeltaIdx) {
+                    aeState.lastEvIndex = targetIdx
+                    aeState.lastEvChangeMs = now
+                    val evFuture = cam.cameraControl.setExposureCompensationIndex(targetIdx)
+                    evFuture.addListener({
+                        runCatching { evFuture.get() }.onFailure { err ->
+                            Log.d("SunCheckAE", "EV comp skipped: ${err.message}")
+                        }
+                    }, mainExec)
                 }
             }
         }
@@ -137,6 +245,7 @@ fun ScannerScreen(
                 val previewView = PreviewView(ctx).apply {
                     scaleType = PreviewView.ScaleType.FILL_CENTER
                 }
+                boundPreviewView = previewView
                 val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                 cameraProviderFuture.addListener({
                     runCatching {
@@ -188,7 +297,24 @@ fun ScannerScreen(
             summerArc = summerArc,
             winterArc = winterArc,
             skyCalibrated = readyToScan,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(boundCamera, boundPreviewView, isCameraOpen) {
+                    detectTapGestures { offset ->
+                        val cam = boundCamera ?: return@detectTapGestures
+                        val pv = boundPreviewView ?: return@detectTapGestures
+                        if (!isCameraOpen || pv.width <= 0 || pv.height <= 0) return@detectTapGestures
+                        aeState.manualOverrideUntilMs = System.currentTimeMillis() + 2500L
+                        aeState.spotAeActive = true
+                        runCatching {
+                            val pt = pv.meteringPointFactory.createPoint(offset.x, offset.y, 0.14f)
+                            val action = FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AE)
+                                .disableAutoCancel()
+                                .build()
+                            cam.cameraControl.startFocusAndMetering(action)
+                        }
+                    }
+                }
         )
 
         // 3. Top Guidance HUD
@@ -419,41 +545,6 @@ fun ScannerScreen(
                             contentDescription = "Reset Scan",
                             tint = Color.White
                         )
-                    }
-
-                    // 1-Tap Anti-Glare Hardware Exposure Control (-1.5 EV / -2.5 EV / Auto 0 EV)
-                    Surface(
-                        onClick = onCycleExposure,
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (state.exposureEv < -0.5f) {
-                            SunAmber.copy(alpha = 0.25f)
-                        } else {
-                            Color.White.copy(alpha = 0.14f)
-                        },
-                        modifier = Modifier.height(50.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Brightness6,
-                                contentDescription = "Exposure Anti-Glare",
-                                tint = if (state.exposureEv < -0.5f) SunGold else Color.White,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = when {
-                                    state.exposureEv <= -2.0f -> "-2.5 EV"
-                                    state.exposureEv < -0.5f -> "-1.5 EV"
-                                    else -> "Auto EV"
-                                },
-                                color = if (state.exposureEv < -0.5f) SunGold else Color.White,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
                     }
 
                     val canFinish = (state.isAiModelReady || state.skySignature != null) &&

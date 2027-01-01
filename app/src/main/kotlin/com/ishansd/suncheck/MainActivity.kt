@@ -149,7 +149,6 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             },
             onSensitivityChange = vm::updateSkySensitivity,
-            onCycleExposure = vm::cycleExposureEv,
             onReset = vm::resetScanHorizon,
             onFinish = vm::finishScanAndShowResults,
             onBack = vm::goHome

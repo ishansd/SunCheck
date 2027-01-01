@@ -250,4 +250,36 @@ class SkyHorizonEngineTest {
         assertTrue("Single glared frame must NOT overwrite clean sky at West 25°", !profile.isBlockedAt(270.0, 25.0))
         assertTrue("Single glared frame must NOT paint inferred wall at West 75°", !profile.isBlockedAt(270.0, 75.0))
     }
+
+    @Test
+    fun highlightMeteringAnchorTargetsBrightSkyOpeningAndSkipsDarkWall() {
+        val w = 64
+        val h = 64
+        val total = w * h
+        // Balcony with dark walls (luma=60) surrounding a bright sky opening on the right-upper quadrant (x in 36..56, y in 12..32)
+        val cls = IntArray(total) { 1 }
+        val r = IntArray(total) { 60 }
+        val g = IntArray(total) { 60 }
+        val b = IntArray(total) { 60 }
+        for (y in 12..32) {
+            for (x in 36..56) {
+                val idx = y * w + x
+                cls[idx] = 2
+                r[idx] = 248
+                g[idx] = 246
+                b[idx] = 242
+            }
+        }
+        val frame = NeuralSkyMaskProcessor.fromAde20kClassMap(cls, w, h, r, g, b)
+        assertTrue("Expected Spot-AE meter target active", frame.hasAeMeterTarget)
+        assertTrue("Expected aeMeterX near right opening (~0.72), got ${frame.aeMeterX}", frame.aeMeterX in 0.62f..0.82f)
+        assertTrue("Expected aeMeterY near upper opening (~0.35), got ${frame.aeMeterY}", frame.aeMeterY in 0.24f..0.46f)
+
+        // Solid dark wall (luma=75) should produce NO Spot-AE target
+        val darkFrame = NeuralSkyMaskProcessor.fromAde20kClassMap(
+            IntArray(total) { 1 }, w, h,
+            IntArray(total) { 75 }, IntArray(total) { 75 }, IntArray(total) { 75 }
+        )
+        assertTrue("Dark wall should not set a Spot-AE sky target", !darkFrame.hasAeMeterTarget)
+    }
 }

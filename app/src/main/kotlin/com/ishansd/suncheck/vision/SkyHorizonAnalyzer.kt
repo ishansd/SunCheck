@@ -37,14 +37,22 @@ data class SkyOverlayFrame(
     val maskWidth: Int = 0,
     val maskHeight: Int = 0,
     val columnKinds: ByteArray? = null,
-    val glareRatio: Float = 0f
+    val glareRatio: Float = 0f,
+    /** Normalized upright (x, y) in [0..1] of the brightest sky/highlight cluster for hardware Spot-AE. */
+    val aeMeterX: Float = -1f,
+    val aeMeterY: Float = -1f
 ) {
+    val hasAeMeterTarget: Boolean
+        get() = aeMeterX in 0f..1f && aeMeterY in 0f..1f
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is SkyOverlayFrame) return false
         return horizonYNormalized.contentEquals(other.horizonYNormalized) &&
             clearSkyRatio == other.clearSkyRatio &&
             glareRatio == other.glareRatio &&
+            aeMeterX == other.aeMeterX &&
+            aeMeterY == other.aeMeterY &&
             maskWidth == other.maskWidth &&
             maskHeight == other.maskHeight &&
             (mask2d?.contentEquals(other.mask2d) ?: (other.mask2d == null)) &&
@@ -55,6 +63,8 @@ data class SkyOverlayFrame(
         var result = horizonYNormalized.contentHashCode()
         result = 31 * result + clearSkyRatio.hashCode()
         result = 31 * result + glareRatio.hashCode()
+        result = 31 * result + aeMeterX.hashCode()
+        result = 31 * result + aeMeterY.hashCode()
         result = 31 * result + maskWidth
         result = 31 * result + maskHeight
         result = 31 * result + (mask2d?.contentHashCode() ?: 0)

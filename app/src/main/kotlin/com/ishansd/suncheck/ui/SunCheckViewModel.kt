@@ -44,7 +44,6 @@ data class SunCheckUiState(
     val isAiModelReady: Boolean = false,
     val skySignature: SkySignature? = null,
     val skySensitivity: Float = 1.0f,
-    val exposureEv: Float = -1.5f, // Default anti-glare hardware exposure (-1.5 EV prevents white sky clipping)
     val overlayFrame: SkyOverlayFrame? = null,
     val horizon: HorizonProfile = HorizonProfile.empty(),
     val panorama: SkyDomePanorama? = null,
@@ -158,18 +157,6 @@ class SunCheckViewModel : ViewModel() {
 
     fun updateSkySensitivity(value: Float) {
         _uiState.update { it.copy(skySensitivity = value.coerceIn(0.45f, 1.75f)) }
-    }
-
-    /** Cycles CameraX hardware exposure compensation: -1.5 EV (Anti-Glare) -> -2.5 EV (Direct Sun) -> 0 EV (Auto). */
-    fun cycleExposureEv() {
-        _uiState.update { state ->
-            val next = when {
-                state.exposureEv <= -2.0f -> 0f
-                state.exposureEv < -0.5f -> -2.5f
-                else -> -1.5f
-            }
-            state.copy(exposureEv = next)
-        }
     }
 
     /**
