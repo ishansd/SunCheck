@@ -155,4 +155,84 @@ class SolarEngineTest {
         assertEquals(SolarVerdict.POOR, report.verdict)
         assertTrue("Open-top West balcony SVF should be ~25-32%, got ${report.skyViewFactorPercent}%", report.skyViewFactorPercent in 22..34)
     }
+
+    @Test
+    fun southernHemisphereSydneyUsesDecemberSummerAndJuneWinter() {
+        val sydney = GeoLocation(-33.8688, 151.2093, "Sydney, AU")
+        val report = SolarPotentialEngine.evaluate(
+            horizon = HorizonProfile.flatClear(),
+            location = sydney,
+            systemSizeKw = 1.0
+        )
+        assertEquals("North", report.optimalFacing)
+        val summerPeak = report.summerArc.maxOf { it.elevationDeg }
+        val winterPeak = report.winterArc.maxOf { it.elevationDeg }
+        assertTrue("Sydney Summer (Dec) peak should be ~79.5°, got $summerPeak", abs(summerPeak - 79.5) < 1.5)
+        assertTrue("Sydney Winter (Jun) peak should be ~32.7°, got $winterPeak", abs(winterPeak - 32.7) < 1.5)
+        assertTrue("Summer arc peak must exceed Winter arc peak", summerPeak > winterPeak + 40.0)
+    }
+
+    @Test
+    fun coveredBalconyRaisedByLowersOverheadCeilingInsteadOfImprovingScore() {
+        val dome = ByteArray(HorizonProfile.BIN_COUNT * HorizonProfile.ELEV_BINS) { HorizonProfile.DOME_BUILDING }
+        val mask = BooleanArray(HorizonProfile.BIN_COUNT) { true }
+        for (az in 0 until HorizonProfile.BIN_COUNT) {
+            val azDeg = az * HorizonProfile.BIN_STEP_DEG
+            if (azDeg in 220.0..320.0) {
+                for (eb in 2..7) dome[az * HorizonProfile.ELEV_BINS + eb] = HorizonProfile.DOME_SKY // 10°..40°
+            }
+        }
+        val balcony = HorizonProfile.fromDomeCells(dome, mask)
+        val base = SolarPotentialEngine.evaluate(balcony, GeoLocation.BENGALURU, standRaiseMeters = 0.0, obstacleDistanceMeters = 4.0)
+        val raised = SolarPotentialEngine.evaluate(balcony, GeoLocation.BENGALURU, standRaiseMeters = 2.0, obstacleDistanceMeters = 4.0)
+        assertTrue(
+            "Raising panel 2m under a 40° roof at 4m must REDUCE or keep score <= base (${base.solarScore} -> ${raised.solarScore})",
+            raised.solarScore <= base.solarScore
+        )
+        assertTrue(
+            "Overhead roof edge must drop when panel rises closer to ceiling (SVF ${base.skyViewFactorPercent}% -> ${raised.skyViewFactorPercent}%)",
+            raised.skyViewFactorPercent < base.skyViewFactorPercent
+        )
+    }
+
+    @Test
+    fun tiltedSkyViewFactorIgnoresNorthWallBehindSteepSouthPanel() {
+        val dome = ByteArray(HorizonProfile.BIN_COUNT * HorizonProfile.ELEV_BINS) { HorizonProfile.DOME_SKY }
+        val mask = BooleanArray(HorizonProfile.BIN_COUNT) { true }
+        // 45° tall wall strictly to the North (300°..60°), completely behind a 45°-tilted South panel
+        for (az in 0 until HorizonProfile.BIN_COUNT) {
+            val azDeg = az * HorizonProfile.BIN_STEP_DEG
+            if (azDeg <= 60.0 || azDeg >= 300.0) {
+                for (eb in 0..8) dome[az * HorizonProfile.ELEV_BINS + eb] = HorizonProfile.DOME_BUILDING
+            }
+        }
+        val profile = HorizonProfile.fromDomeCells(dome, mask)
+        val horizSvf = SolarAstronomy.skyViewFactor(profile)
+        val tiltedSvf = SolarAstronomy.tiltedSkyViewFactor(profile, tiltDeg = 45.0, panelAzimuthDeg = 180.0)
+        assertTrue("Horizontal SVF should drop to ~0.83, got $horizSvf", horizSvf < 0.88)
+        assertTrue("Tilted South panel SVF should ignore North wall behind it (>= 0.98), got $tiltedSvf", tiltedSvf >= 0.98)
+    }
+
+    @Test
+    fun partiallyScannedColumnBorrowsAdjacentCeilingAndPreservesBuildingKind() {
+        val dome = ByteArray(HorizonProfile.BIN_COUNT * HorizonProfile.ELEV_BINS) { HorizonProfile.DOME_UNSEEN }
+        val mask = BooleanArray(HorizonProfile.BIN_COUNT) { false }
+        val ab = HorizonProfile.azimuthToBin(180.0)
+        // Center column scanned only low (trees 0°..35°), upper bands UNSEEN
+        mask[ab] = true
+        for (eb in 0..6) dome[ab * HorizonProfile.ELEV_BINS + eb] = HorizonProfile.DOME_TREE
+        dome[ab * HorizonProfile.ELEV_BINS + 7] = HorizonProfile.DOME_BUILDING // explicit building overhang
+        // Adjacent column saw overhead ceiling at 50°..90°
+        val adj = (ab + 1) % HorizonProfile.BIN_COUNT
+        mask[adj] = true
+        for (eb in 10..17) dome[adj * HorizonProfile.ELEV_BINS + eb] = HorizonProfile.DOME_BUILDING
+
+        val profile = HorizonProfile.fromDomeCells(dome, mask)
+        assertTrue("Partially scanned column must borrow adjacent ceiling at 60°", profile.isBlockedAt(180.0, 60.0))
+        assertEquals(
+            "Explicit DOME_BUILDING cell must NOT be mislabeled TREE in a tree-dominated column",
+            ObstructionKind.BUILDING,
+            profile.cellObstructionKind(ab, 7)
+        )
+    }
 }

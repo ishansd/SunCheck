@@ -10,6 +10,7 @@ import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview as CameraPreview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -169,9 +170,16 @@ fun ScannerScreen(
                     aeState.lastMeterY = overlay.aeMeterY
                     aeState.spotAeActive = true
                     runCatching {
+                        val pvW = pv.width.toFloat()
+                        val pvH = pv.height.toFloat()
+                        val fillScale = maxOf(pvW / 3f, pvH / 4f)
+                        val rectW = 3f * fillScale
+                        val rectH = 4f * fillScale
+                        val rectLeft = (pvW - rectW) * 0.5f
+                        val rectTop = (pvH - rectH) * 0.5f
                         val pt = pv.meteringPointFactory.createPoint(
-                            overlay.aeMeterX * pv.width,
-                            overlay.aeMeterY * pv.height,
+                            (rectLeft + overlay.aeMeterX * rectW).coerceIn(0f, pvW),
+                            (rectTop + overlay.aeMeterY * rectH).coerceIn(0f, pvH),
                             0.14f
                         )
                         val action = FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AE)
@@ -226,10 +234,12 @@ fun ScannerScreen(
     }
 
     val summerArc = remember(state.effectiveLocation.latitudeDeg) {
-        SolarAstronomy.daySunArc(state.effectiveLocation.latitudeDeg, 172, stepMinutes = 30)
+        val doy = SolarAstronomy.summerSolsticeDoy(state.effectiveLocation.latitudeDeg)
+        SolarAstronomy.daySunArc(state.effectiveLocation.latitudeDeg, doy, stepMinutes = 30)
     }
     val winterArc = remember(state.effectiveLocation.latitudeDeg) {
-        SolarAstronomy.daySunArc(state.effectiveLocation.latitudeDeg, 355, stepMinutes = 30)
+        val doy = SolarAstronomy.winterSolsticeDoy(state.effectiveLocation.latitudeDeg)
+        SolarAstronomy.daySunArc(state.effectiveLocation.latitudeDeg, doy, stepMinutes = 30)
     }
 
     DisposableEffect(Unit) {
@@ -251,9 +261,15 @@ fun ScannerScreen(
                 cameraProviderFuture.addListener({
                     runCatching {
                         val cameraProvider = cameraProviderFuture.get()
-                        val preview = CameraPreview.Builder().build().also {
-                            it.surfaceProvider = previewView.surfaceProvider
-                        }
+                        val previewSelector = ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                            .build()
+                        val preview = CameraPreview.Builder()
+                            .setResolutionSelector(previewSelector)
+                            .build()
+                            .also {
+                                it.surfaceProvider = previewView.surfaceProvider
+                            }
                         val resolutionSelector = ResolutionSelector.Builder()
                             .setResolutionStrategy(
                                 ResolutionStrategy(
@@ -494,22 +510,27 @@ fun ScannerScreen(
                                     }
                                 }
                             }
-                            Text(
-                                text = when {
-                                    allDone ->
-                                        "Horizon & overhead sky captured! Tap See My Solar Score."
-                                    phase2 ->
-                                        "Tilt ~50° up & pan to check balcony roof or high trees (or finish now if open sky)."
-                                    state.isAiModelReady && (state.overlayFrame?.clearSkyRatio ?: 1f) < 0.05f ->
-                                        "Wall/roof blocks view — tilt up if sky is above, or keep turning."
-                                    state.isAiModelReady ->
-                                        "Sweep East → South → West. Green = Sky • Amber = Trees • Red = Walls/Roofs."
-                                    else ->
-                                        "Sweep East → South → West. Green = Clear Sky • Red = Trees & Walls."
-                                },
-                                color = Color.White.copy(alpha = 0.82f),
-                                style = MaterialTheme.typography.bodySmall
-                            )
+                                val sweepDir = if (state.effectiveLocation.latitudeDeg >= 0.0) {
+                                    "East → South → West"
+                                } else {
+                                    "East → North → West"
+                                }
+                                Text(
+                                    text = when {
+                                        allDone ->
+                                            "Horizon & overhead sky captured! Tap See My Solar Score."
+                                        phase2 ->
+                                            "Tilt ~50° up & pan to check balcony roof or high trees (or finish now if open sky)."
+                                        state.isAiModelReady && (state.overlayFrame?.clearSkyRatio ?: 1f) < 0.05f ->
+                                            "Wall/roof blocks view — tilt up if sky is above, or keep turning."
+                                        state.isAiModelReady ->
+                                            "Sweep $sweepDir. Green = Sky • Amber = Trees • Red = Walls/Roofs."
+                                        else ->
+                                            "Sweep $sweepDir. Green = Clear Sky • Red = Trees & Walls."
+                                    },
+                                    color = Color.White.copy(alpha = 0.82f),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
                         }
                     }
                 }
@@ -633,40 +654,46 @@ private fun SkyArOverlayCanvas(
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
+        // Exact FILL_CENTER rendered rect of the upright 3:4 camera stream inside PreviewView
+        val fillScale = maxOf(w / 3f, h / 4f)
+        val rectW = 3f * fillScale
+        val rectH = 4f * fillScale
+        val rectLeft = (w - rectW) * 0.5f
+        val rectTop = (h - rectH) * 0.5f
 
-        // 1. Draw translucent Green (Sky) and Red (Trees/Walls/Buildings) overlay
+        // 1. Draw translucent Green (Sky), Amber (Trees), Red (Walls) aligned 1:1 with FILL_CENTER preview
         if (skyCalibrated && maskBitmap != null) {
             drawImage(
                 image = maskBitmap,
-                dstOffset = IntOffset.Zero,
-                dstSize = IntSize(w.roundToInt(), h.roundToInt())
+                dstOffset = IntOffset(rectLeft.roundToInt(), rectTop.roundToInt()),
+                dstSize = IntSize(rectW.roundToInt(), rectH.roundToInt())
             )
         } else if (skyCalibrated && overlay != null && overlay.horizonYNormalized.isNotEmpty()) {
             val cols = overlay.horizonYNormalized.size
             val skyPath = Path().apply {
-                moveTo(0f, 0f)
-                lineTo(w, 0f)
+                moveTo(rectLeft, rectTop)
+                lineTo(rectLeft + rectW, rectTop)
                 for (c in cols - 1 downTo 0) {
-                    val x = (c.toFloat() / (cols - 1).coerceAtLeast(1)) * w
-                    val y = overlay.horizonYNormalized[c].coerceIn(0f, 1f) * h
+                    val x = rectLeft + (c.toFloat() / (cols - 1).coerceAtLeast(1)) * rectW
+                    val y = rectTop + overlay.horizonYNormalized[c].coerceIn(0f, 1f) * rectH
                     lineTo(x, y)
                 }
                 close()
             }
             val obsPath = Path().apply {
-                moveTo(0f, h)
+                moveTo(rectLeft, rectTop + rectH)
                 for (c in 0 until cols) {
-                    val x = (c.toFloat() / (cols - 1).coerceAtLeast(1)) * w
-                    val y = overlay.horizonYNormalized[c].coerceIn(0f, 1f) * h
+                    val x = rectLeft + (c.toFloat() / (cols - 1).coerceAtLeast(1)) * rectW
+                    val y = rectTop + overlay.horizonYNormalized[c].coerceIn(0f, 1f) * rectH
                     lineTo(x, y)
                 }
-                lineTo(w, h)
+                lineTo(rectLeft + rectW, rectTop + rectH)
                 close()
             }
             val linePath = Path().apply {
                 for (c in 0 until cols) {
-                    val x = (c.toFloat() / (cols - 1).coerceAtLeast(1)) * w
-                    val y = overlay.horizonYNormalized[c].coerceIn(0f, 1f) * h
+                    val x = rectLeft + (c.toFloat() / (cols - 1).coerceAtLeast(1)) * rectW
+                    val y = rectTop + overlay.horizonYNormalized[c].coerceIn(0f, 1f) * rectH
                     if (c == 0) moveTo(x, y) else lineTo(x, y)
                 }
             }
@@ -680,13 +707,17 @@ private fun SkyArOverlayCanvas(
             )
         }
 
-        // 2. Project Summer (Jun 21) & Winter (Dec 21) sun paths via exact 3x3 rotation matrix
+        // 2. Project Summer & Winter sun paths via exact 3x3 rotation matrix into the exact 3:4 preview rect
         if (pose.hasSensor) {
             drawProjectedSunArc(
                 arc = summerArc,
                 pose = pose,
                 azimuthOffsetDeg = azimuthOffsetDeg,
                 fov = fov,
+                rectLeft = rectLeft,
+                rectTop = rectTop,
+                rectW = rectW,
+                rectH = rectH,
                 color = SunGold.copy(alpha = 0.9f),
                 dashed = false
             )
@@ -695,6 +726,10 @@ private fun SkyArOverlayCanvas(
                 pose = pose,
                 azimuthOffsetDeg = azimuthOffsetDeg,
                 fov = fov,
+                rectLeft = rectLeft,
+                rectTop = rectTop,
+                rectW = rectW,
+                rectH = rectH,
                 color = Color(0xFFFB923C).copy(alpha = 0.95f),
                 dashed = true
             )
@@ -723,6 +758,10 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawProjectedSunArc
     pose: CameraPose,
     azimuthOffsetDeg: Float,
     fov: CameraFov,
+    rectLeft: Float,
+    rectTop: Float,
+    rectW: Float,
+    rectH: Float,
     color: Color,
     dashed: Boolean
 ) {
@@ -755,8 +794,8 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawProjectedSunArc
         val depth = -vz
         val uNorm = (vx / depth) / (2.0 * tanHalfH)
         val vNorm = (vy / depth) / (2.0 * tanHalfV)
-        val x = size.width * (0.5f + uNorm.toFloat())
-        val y = size.height * (0.5f - vNorm.toFloat())
+        val x = rectLeft + rectW * (0.5f + uNorm.toFloat())
+        val y = rectTop + rectH * (0.5f - vNorm.toFloat())
 
         val inBounds = x in -size.width * 0.4f..size.width * 1.4f &&
             y in -size.height * 0.4f..size.height * 1.4f
@@ -784,10 +823,11 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawProjectedSunArc
 }
 
 /**
- * Live mini 2D top-down Sky Dome Radar showing both:
+ * Live mini 2D top-down Sky Dome Radar (sky-looking-up orientation matching PolarSkyDomeView:
+ * N = top, E = left, S = bottom, W = right) showing both:
  * - Outer ring (0°..45°): horizon buildings & trees
  * - Inner ring (45°..90°): overhead sky / balcony ceiling / canopy
- * Plus a glowing gold reticle dot that moves inward toward the center as you tilt up!
+ * Aggregates every cell in each 2x3 block so no horizon band is skipped.
  */
 @Composable
 private fun LiveSkyDomeRadar(
@@ -801,27 +841,42 @@ private fun LiveSkyDomeRadar(
         val cx = size.width / 2f
         val cy = size.height / 2f
 
-        // Dark sky-dome backdrop
         drawCircle(
             color = Color.White.copy(alpha = 0.12f),
             radius = radius,
             center = Offset(cx, cy)
         )
 
-        // Draw 2D dome sectors (36 azimuth sectors x 6 radial elevation rings for crisp 60fps rendering)
-        val azStep = 2 // every 10° (2 x 5° bins)
-        val elStep = 3 // every 15° (3 x 5° bands)
+        // Draw 2D dome sectors counter-clockwise from North (N=top, E=left, S=bottom, W=right)
+        val azStep = 2 // 10° sectors (2 x 5° bins)
+        val elStep = 3 // 15° rings (3 x 5° bands)
         for (az in 0 until HorizonProfile.BIN_COUNT step azStep) {
-            val azDeg = (az + 1) * HorizonProfile.BIN_STEP_DEG
-            val startAngle = (azDeg - 5.0 - 90.0).toFloat()
+            val azCenterDeg = (az + 0.5) * HorizonProfile.BIN_STEP_DEG
+            // Counter-clockwise sky-looking-up arc angle: 0°(N) -> -90°, 90°(E) -> -180°, 270°(W) -> 0°
+            val startAngle = (-90.0 - (azCenterDeg + 5.0)).toFloat()
             for (eb in 0 until HorizonProfile.ELEV_BINS step elStep) {
-                val cell = horizon.cellAt(az, eb + 1)
-                val color = when (cell) {
-                    HorizonProfile.DOME_SKY -> Color(0xFF4ADE80).copy(alpha = 0.85f)
-                    HorizonProfile.DOME_TREE -> Color(0xFFF59E0B).copy(alpha = 0.85f)
-                    HorizonProfile.DOME_BUILDING -> Color(0xFFEF4444).copy(alpha = 0.85f)
-                    HorizonProfile.DOME_INFERRED_SKY -> Color(0xFF4ADE80).copy(alpha = 0.22f)
-                    HorizonProfile.DOME_INFERRED_BLOCKED -> Color(0xFFEF4444).copy(alpha = 0.25f)
+                // Aggregate all 2x3 cells in this block, prioritizing direct observations over inferred/unseen
+                var obsSky = 0; var obsTree = 0; var obsBldg = 0
+                var infSky = 0; var infBlk = 0
+                for (da in 0 until azStep) {
+                    for (de in 0 until elStep) {
+                        when (horizon.cellAt(az + da, eb + de)) {
+                            HorizonProfile.DOME_SKY -> obsSky++
+                            HorizonProfile.DOME_TREE -> obsTree++
+                            HorizonProfile.DOME_BUILDING -> obsBldg++
+                            HorizonProfile.DOME_INFERRED_SKY -> infSky++
+                            HorizonProfile.DOME_INFERRED_BLOCKED -> infBlk++
+                        }
+                    }
+                }
+                val color = when {
+                    obsSky + obsTree + obsBldg > 0 -> when {
+                        obsSky >= obsTree + obsBldg -> Color(0xFF4ADE80).copy(alpha = 0.85f)
+                        obsTree > obsBldg -> Color(0xFFF59E0B).copy(alpha = 0.85f)
+                        else -> Color(0xFFEF4444).copy(alpha = 0.85f)
+                    }
+                    infBlk > 0 -> Color(0xFFEF4444).copy(alpha = 0.25f)
+                    infSky > 0 -> Color(0xFF4ADE80).copy(alpha = 0.22f)
                     else -> continue
                 }
                 val rOuter = radius * (1f - eb / HorizonProfile.ELEV_BINS.toFloat())
@@ -857,11 +912,11 @@ private fun LiveSkyDomeRadar(
             )
         )
 
-        // Live camera pointing dot (moves inward toward center as pitch climbs 0° -> 90°)
+        // Live camera pointing dot (sky-looking-up: N=top, E=left, S=bottom, W=right)
         val rNorm = ((90f - currentPitchDeg.coerceIn(0f, 90f)) / 90f)
-        val rad = Math.toRadians((currentAzimuthDeg - 90f).toDouble())
-        val dotX = cx + (radius * rNorm * cos(rad)).toFloat()
-        val dotY = cy + (radius * rNorm * sin(rad)).toFloat()
+        val rad = Math.toRadians(currentAzimuthDeg.toDouble())
+        val dotX = cx - (radius * rNorm * sin(rad)).toFloat()
+        val dotY = cy - (radius * rNorm * cos(rad)).toFloat()
         drawCircle(
             color = Color.White,
             radius = 5.dp.toPx(),

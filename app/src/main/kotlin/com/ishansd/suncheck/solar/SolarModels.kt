@@ -83,26 +83,31 @@ data class HorizonProfile(
 
     /**
      * Resolves whether cell ([azBin], [elBin]) is obstructed.
-     * For unscanned azimuths, borrows from the nearest scanned neighbor within ±45° so small
-     * scanning gaps between walls don't falsely turn into open sky.
+     * For any unseen cell (even in a partially scanned column whose upper bands weren't scanned),
+     * borrows from the nearest azimuth neighbor within ±45° that observed band [elBin].
+     * Checks both equidistant left/right neighbors conservatively (prefers blocked on tie).
      */
     fun resolvedCellAt(azBin: Int, elBin: Int): Byte {
         val ab = ((azBin % BIN_COUNT) + BIN_COUNT) % BIN_COUNT
         val eb = elBin.coerceIn(0, ELEV_BINS - 1)
         val raw = domeCells[ab * ELEV_BINS + eb]
         if (raw != DOME_UNSEEN) return raw
-        if (!scannedMask[ab]) {
-            for (d in 1..9) { // up to ±45°
-                val left = (ab - d + BIN_COUNT) % BIN_COUNT
-                if (scannedMask[left]) {
-                    val lc = domeCells[left * ELEV_BINS + eb]
-                    if (lc != DOME_UNSEEN) return lc
-                }
-                val right = (ab + d) % BIN_COUNT
-                if (scannedMask[right]) {
-                    val rc = domeCells[right * ELEV_BINS + eb]
-                    if (rc != DOME_UNSEEN) return rc
-                }
+
+        for (d in 1..9) { // up to ±45°
+            val left = (ab - d + BIN_COUNT) % BIN_COUNT
+            val right = (ab + d) % BIN_COUNT
+            val lc = domeCells[left * ELEV_BINS + eb]
+            val rc = domeCells[right * ELEV_BINS + eb]
+            val leftSeen = lc != DOME_UNSEEN
+            val rightSeen = rc != DOME_UNSEEN
+            if (leftSeen && rightSeen) {
+                val leftBlocked = (lc == DOME_TREE || lc == DOME_BUILDING || lc == DOME_INFERRED_BLOCKED)
+                val rightBlocked = (rc == DOME_TREE || rc == DOME_BUILDING || rc == DOME_INFERRED_BLOCKED)
+                return if (leftBlocked && !rightBlocked) lc else if (rightBlocked && !leftBlocked) rc else lc
+            } else if (leftSeen) {
+                return lc
+            } else if (rightSeen) {
+                return rc
             }
         }
         return DOME_UNSEEN
@@ -123,8 +128,9 @@ data class HorizonProfile(
     fun cellObstructionKind(azBin: Int, elBin: Int): ObstructionKind {
         return when (resolvedCellAt(azBin, elBin)) {
             DOME_TREE -> ObstructionKind.TREE
-            DOME_BUILDING, DOME_INFERRED_BLOCKED -> {
-                // Preserve tree classification if column dominant kind is TREE
+            DOME_BUILDING -> ObstructionKind.BUILDING
+            DOME_INFERRED_BLOCKED -> {
+                // Preserve tree classification only for inferred continuation above a tree column
                 val dom = ObstructionKind.fromCode(obstructionKinds[((azBin % BIN_COUNT) + BIN_COUNT) % BIN_COUNT])
                 if (dom == ObstructionKind.TREE) ObstructionKind.TREE else ObstructionKind.BUILDING
             }
@@ -233,9 +239,12 @@ data class HorizonProfile(
 
     /**
      * Geometrically simulates raising solar panels by [raiseMeters] above the scan height,
-     * assuming lower-horizon obstructions are at horizontal distance [obstacleDistanceMeters].
-     * Overhead ceilings/overhangs and full 90° floor-to-ceiling walls are preserved realistically
-     * (raising a stand cannot shine sunlight through an apartment wall or balcony roof!).
+     * assuming obstructions are at horizontal distance [obstacleDistanceMeters].
+     * - Ground-rising lower obstructions (trees, parapets, neighboring roofs) drop in elevation.
+     * - Overhead ceilings / balcony roofs (blocked bands ABOVE an open sky band) ALSO drop in
+     *   elevation as the panel moves closer to the ceiling (blocking more sky, or 100% if raised
+     *   into/above the ceiling!).
+     * - Solid floor-to-ceiling 90° walls remain 100% blocked.
      */
     fun raisedBy(raiseMeters: Double, obstacleDistanceMeters: Double): HorizonProfile {
         if (raiseMeters <= 0.0 || obstacleDistanceMeters <= 0.5) return this
@@ -255,12 +264,12 @@ data class HorizonProfile(
             }
 
             if (firstSkyEl == -1) {
-                // Entire column is solid wall/roof (0°..90°) or unseen — raising stand doesn't remove a floor-to-ceiling wall
+                // Entire column is solid wall/roof (0°..90°) or unseen
                 newElevs[az] = elevationsDeg[az]
                 continue
             }
 
-            // Only lower obstructions below firstSkyEl (ground-rising trees/parapets/buildings) shrink when raised
+            // 1. Shrink lower ground-rising obstruction below firstSkyEl
             val oldLowerElDeg = elevationsDeg[az].toDouble().coerceIn(0.0, 89.0)
             val newLowerElDeg = if (oldLowerElDeg <= 0.5) {
                 0.0
@@ -269,13 +278,51 @@ data class HorizonProfile(
                 val newHeight = max(0.0, obsHeight - raiseMeters)
                 Math.toDegrees(atan2(newHeight, obstacleDistanceMeters))
             }
-            newElevs[az] = newLowerElDeg.toFloat()
 
-            // Clear any lower-obstruction cells that are now strictly above newLowerElDeg (still below firstSkyEl)
-            for (el in 0 until firstSkyEl) {
-                val bandMid = (el + 0.5) * ELEV_STEP_DEG
-                if (bandMid >= newLowerElDeg) {
-                    newDome[base + el] = DOME_SKY
+            // 2. Check if there is an overhead ceiling / balcony roof above firstSkyEl
+            var ceilingStartEl = -1
+            var ceilingCell: Byte = DOME_BUILDING
+            for (el in (firstSkyEl + 1) until ELEV_BINS) {
+                val c = domeCells[base + el]
+                if (c == DOME_BUILDING || c == DOME_TREE || c == DOME_INFERRED_BLOCKED) {
+                    ceilingStartEl = el
+                    ceilingCell = if (c == DOME_TREE) DOME_TREE else DOME_BUILDING
+                    break
+                }
+            }
+
+            if (ceilingStartEl == -1) {
+                // Open sky above: clear lower obstruction cells now above newLowerElDeg
+                newElevs[az] = newLowerElDeg.toFloat()
+                for (el in 0 until firstSkyEl) {
+                    val bandMid = (el + 0.5) * ELEV_STEP_DEG
+                    if (bandMid >= newLowerElDeg) {
+                        newDome[base + el] = DOME_SKY
+                    }
+                }
+            } else {
+                // Covered balcony / overhang: raising the panel moves it CLOSER to the overhead roof!
+                // Assume balcony overhang lip is at min(obstacleDistanceMeters, 3.0m) or obstacleDistanceMeters
+                val oldCeilElDeg = (ceilingStartEl * ELEV_STEP_DEG).coerceIn(1.0, 89.0)
+                val ceilHeight = obstacleDistanceMeters * tan(Math.toRadians(oldCeilElDeg))
+                val newCeilHeight = ceilHeight - raiseMeters
+                val newCeilElDeg = Math.toDegrees(atan2(newCeilHeight, obstacleDistanceMeters))
+
+                if (newCeilElDeg <= newLowerElDeg) {
+                    // Raised into or past the overhead ceiling: entire column blocked!
+                    for (el in 0 until ELEV_BINS) {
+                        newDome[base + el] = ceilingCell
+                    }
+                    newElevs[az] = 90f
+                } else {
+                    newElevs[az] = newLowerElDeg.toFloat()
+                    for (el in 0 until ELEV_BINS) {
+                        val bandMid = (el + 0.5) * ELEV_STEP_DEG
+                        when {
+                            bandMid >= newCeilElDeg -> newDome[base + el] = ceilingCell
+                            bandMid >= newLowerElDeg && el < firstSkyEl -> newDome[base + el] = DOME_SKY
+                        }
+                    }
                 }
             }
         }
@@ -330,9 +377,10 @@ data class HorizonProfile(
         const val DOME_INFERRED_SKY: Byte = 4
         const val DOME_INFERRED_BLOCKED: Byte = 5
 
+        /** Nearest-center 5° azimuth bin: bin `b` is centered at `5*b` degrees (0°, 5°, ..., 355°). */
         fun azimuthToBin(azimuthDeg: Double): Int {
             val norm = ((azimuthDeg % 360.0) + 360.0) % 360.0
-            return ((norm / BIN_STEP_DEG).toInt()) % BIN_COUNT
+            return (((norm + BIN_STEP_DEG * 0.5) / BIN_STEP_DEG).toInt()) % BIN_COUNT
         }
 
         fun buildDomeFromLowerHorizon(

@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 enum class AppScreen {
@@ -87,6 +88,7 @@ class SunCheckViewModel : ViewModel() {
     private val latestYuvRef = AtomicReference<Triple<FloatArray, FloatArray, FloatArray>?>(null)
     private val aiSegmenterRef = AtomicReference<OnnxSkySegmenter?>(null)
     private val aiInitStarted = AtomicBoolean(false)
+    private val scanGeneration = AtomicLong(0L)
     private val panoramaBuilder = SkyDomePanoramaBuilder()
     private var lastFrameAnalyzeMs: Long = 0L
     private var upwardSteadyFrames: Int = 0
@@ -127,6 +129,7 @@ class SunCheckViewModel : ViewModel() {
     }
 
     fun startLiveScan() {
+        scanGeneration.incrementAndGet()
         upwardSteadyFrames = 0
         pendingManualSkyCapture.set(false)
         panoramaBuilder.reset()
@@ -145,6 +148,7 @@ class SunCheckViewModel : ViewModel() {
     }
 
     fun resetScanHorizon() {
+        scanGeneration.incrementAndGet()
         upwardSteadyFrames = 0
         panoramaBuilder.reset()
         _uiState.update {
@@ -185,6 +189,7 @@ class SunCheckViewModel : ViewModel() {
             nowMillis
         )
         if (sun.elevationDeg < 2.0) return false
+        scanGeneration.incrementAndGet()
         val offset = ((sun.azimuthDeg.toFloat() - state.pose.azimuthDeg) % 360f + 360f) % 360f
         panoramaBuilder.reset()
         _uiState.update {
@@ -206,6 +211,7 @@ class SunCheckViewModel : ViewModel() {
      * v1.0 zenith-calibrated YUV heuristic if model is unavailable.
      */
     fun analyzeCameraFrame(imageProxy: ImageProxy) {
+        val gen = scanGeneration.get()
         val state = _uiState.value
         if (state.screen != AppScreen.SCANNER) return
 
@@ -245,7 +251,7 @@ class SunCheckViewModel : ViewModel() {
                 } else {
                     upwardSteadyFrames = 0
                 }
-                if (sky != null) {
+                if (sky != null && scanGeneration.get() == gen) {
                     _uiState.update { it.copy(skySignature = sky) }
                 }
                 return
@@ -260,26 +266,32 @@ class SunCheckViewModel : ViewModel() {
             )
         }
 
-        val updatedHorizon = if (state.pose.hasSensor) {
+        // Discard frame if Reset, Sun Lock, or screen exit occurred while ONNX inference was in flight
+        if (scanGeneration.get() != gen) return
+
+        if (state.pose.hasSensor) {
             panoramaBuilder.fuseFrame(
                 image = imageProxy,
                 pose = state.pose,
                 fov = state.fov,
                 azimuthOffsetDeg = state.azimuthOffsetDeg
             )
-            SkyHorizonEngine.fuseHorizonIntoProfile(
-                current = state.horizon,
-                overlay = overlay,
-                pose = state.pose,
-                fov = state.fov,
-                azimuthOffsetDeg = state.azimuthOffsetDeg
-            )
-        } else {
-            state.horizon
         }
 
-        _uiState.update {
-            it.copy(
+        _uiState.update { cur ->
+            if (scanGeneration.get() != gen || cur.screen != AppScreen.SCANNER) return@update cur
+            val updatedHorizon = if (state.pose.hasSensor) {
+                SkyHorizonEngine.fuseHorizonIntoProfile(
+                    current = cur.horizon,
+                    overlay = overlay,
+                    pose = state.pose,
+                    fov = state.fov,
+                    azimuthOffsetDeg = state.azimuthOffsetDeg
+                )
+            } else {
+                cur.horizon
+            }
+            cur.copy(
                 overlayFrame = overlay,
                 horizon = updatedHorizon
             )

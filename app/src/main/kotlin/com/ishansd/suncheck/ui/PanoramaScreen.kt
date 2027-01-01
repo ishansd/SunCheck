@@ -51,6 +51,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -90,13 +91,15 @@ fun PanoramaScreen(
     var showSunPaths by remember { mutableStateOf(true) }
 
     val summerArc = remember(state.effectiveLocation.latitudeDeg) {
-        SolarAstronomy.daySunArcWithHours(state.effectiveLocation.latitudeDeg, 172, stepMinutes = 15)
+        val doy = SolarAstronomy.summerSolsticeDoy(state.effectiveLocation.latitudeDeg)
+        SolarAstronomy.daySunArcWithHours(state.effectiveLocation.latitudeDeg, doy, stepMinutes = 15)
     }
     val equinoxArc = remember(state.effectiveLocation.latitudeDeg) {
         SolarAstronomy.daySunArcWithHours(state.effectiveLocation.latitudeDeg, 80, stepMinutes = 15)
     }
     val winterArc = remember(state.effectiveLocation.latitudeDeg) {
-        SolarAstronomy.daySunArcWithHours(state.effectiveLocation.latitudeDeg, 355, stepMinutes = 15)
+        val doy = SolarAstronomy.winterSolsticeDoy(state.effectiveLocation.latitudeDeg)
+        SolarAstronomy.daySunArcWithHours(state.effectiveLocation.latitudeDeg, doy, stepMinutes = 15)
     }
 
     Column(
@@ -206,6 +209,7 @@ fun PanoramaScreen(
                     EquirectangularPanoramaView(
                         panorama = panorama,
                         horizon = horizon,
+                        isNorthernHemisphere = state.effectiveLocation.latitudeDeg >= 0.0,
                         showAiMask = showAiMask,
                         showSunPaths = showSunPaths,
                         summerArc = summerArc,
@@ -430,6 +434,7 @@ private fun PolarSkyDomeView(
 private fun EquirectangularPanoramaView(
     panorama: SkyDomePanorama?,
     horizon: HorizonProfile,
+    isNorthernHemisphere: Boolean,
     showAiMask: Boolean,
     showSunPaths: Boolean,
     summerArc: List<Pair<Double, SunAngle>>,
@@ -440,8 +445,12 @@ private fun EquirectangularPanoramaView(
     val panoBitmap = remember(panorama, horizon, showAiMask) {
         renderEquirectangularBitmap(panorama, horizon, showAiMask).asImageBitmap()
     }
-    // Start centered roughly around South (180°) so East->South->West is immediately visible
-    val scrollState = rememberScrollState(initial = 420)
+    // Density-aware initial scroll centered on South (180° -> 360.dp) in North, or North (0°) in South
+    val density = LocalDensity.current
+    val initialScrollPx = remember(density, isNorthernHemisphere) {
+        if (isNorthernHemisphere) with(density) { 360.dp.roundToPx() } else 0
+    }
+    val scrollState = rememberScrollState(initial = initialScrollPx)
 
     Column(
         modifier = modifier,

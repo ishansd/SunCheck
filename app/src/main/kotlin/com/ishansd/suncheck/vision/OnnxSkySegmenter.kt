@@ -14,10 +14,11 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.Collections
 import kotlin.math.cos
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tan
 
 /**
  * Pure-Kotlin post-processor converting a 2D ADE20K (150-class) semantic class map into:
@@ -188,7 +189,8 @@ object NeuralSkyMaskProcessor {
         // (never crosses dark edges, foliage, or normal sunlit white walls below luma 234)
         if (hasRgb) {
             val next = isSky.copyOf()
-            repeat(12) {
+            var pass = 0
+            while (pass < 12) {
                 var changed = false
                 for (oy in 0 until OVERLAY_H) {
                     val rowOff = oy * OVERLAY_W
@@ -206,8 +208,9 @@ object NeuralSkyMaskProcessor {
                         }
                     }
                 }
-                if (!changed) return@repeat
+                if (!changed) break
                 next.copyInto(isSky)
+                pass++
             }
         }
 
@@ -335,6 +338,7 @@ object NeuralSkyMaskProcessor {
             horizonYNormalized = smoothed,
             clearSkyRatio = (skyPixels.toFloat() / total).coerceIn(0f, 1f),
             mask2d = contoured,
+            rawMask2d = mask,
             maskWidth = OVERLAY_W,
             maskHeight = OVERLAY_H,
             columnKinds = colKinds,
@@ -417,8 +421,8 @@ class OnnxSkySegmenter private constructor(
     }
 
     /**
-     * Marks cells within ~18° angular radius of the current daytime Sun so clipped glare
-     * right around the solar disc is never misclassified as a solid wall/building.
+     * Marks cells within ~18° exact 3D angular radius of the current daytime Sun using the
+     * 3x3 True-North rotation matrix (exact across all roll angles and straight-up zenith tilts).
      */
     private fun fillSunHaloMask(
         pose: CameraPose?,
@@ -429,36 +433,39 @@ class OnnxSkySegmenter private constructor(
         if (pose == null || !pose.hasSensor || fov == null || sun == null || sun.elevationDeg < 2.0) {
             return false
         }
-        val camAz = ((pose.azimuthDeg + azimuthOffsetDeg) % 360.0 + 360.0) % 360.0
-        var dAz = sun.azimuthDeg - camAz
-        while (dAz > 180.0) dAz -= 360.0
-        while (dAz < -180.0) dAz += 360.0
-        val pitchScale = max(0.30, cos(Math.toRadians(pose.pitchDeg.toDouble().coerceIn(-80.0, 80.0))))
-        val dxWorld = dAz * pitchScale
-        val dyWorld = sun.elevationDeg - pose.pitchDeg.toDouble()
+        val rMat = pose.trueNorthRotationMatrix()
+        val azRad = Math.toRadians(sun.azimuthDeg - azimuthOffsetDeg)
+        val elRad = Math.toRadians(sun.elevationDeg)
+        val cosEl = cos(elRad)
+        val sx = cosEl * sin(azRad)
+        val sy = cosEl * cos(azRad)
+        val sz = sin(elRad)
 
-        // Skip quickly if Sun is far outside the camera frame (> 45° from lens center)
-        if (hypot(dxWorld, dyWorld) > max(fov.horizontalDeg, fov.verticalDeg) * 0.85 + 18.0) {
+        // World ENU -> Device coordinates via R^T * sun_world
+        val sunDevX = rMat[0] * sx + rMat[3] * sy + rMat[6] * sz
+        val sunDevY = rMat[1] * sx + rMat[4] * sy + rMat[7] * sz
+        val sunDevZ = rMat[2] * sx + rMat[5] * sy + rMat[8] * sz
+
+        // Camera forward is (0, 0, -1); skip quickly if Sun is far behind/outside the lens
+        val cosMaxView = cos(Math.toRadians(max(fov.horizontalDeg, fov.verticalDeg) * 0.75 + 18.0))
+        if (-sunDevZ < cosMaxView) {
             return false
         }
 
-        // Rotate world offset back into rolled camera screen coordinates
-        val rollRad = Math.toRadians(pose.rollDeg.toDouble())
-        val cosR = cos(rollRad)
-        val sinR = sin(rollRad)
-        val sunDxDeg = dxWorld * cosR + dyWorld * sinR
-        val sunDyDeg = -dxWorld * sinR + dyWorld * cosR
-
-        val radiusDeg = 18.0
+        val tanHalfH = tan(Math.toRadians(fov.horizontalDeg * 0.5))
+        val tanHalfV = tan(Math.toRadians(fov.verticalDeg * 0.5))
+        val cosHaloThreshold = cos(Math.toRadians(18.0))
         var anyMarked = false
+
         for (oy in 0 until OUT_H) {
-            val cellDyDeg = (0.5 - (oy + 0.5) / OUT_H.toDouble()) * fov.verticalDeg
-            val ddy = cellDyDeg - sunDyDeg
+            val dy = (2.0 * (0.5 - (oy + 0.5) / OUT_H.toDouble())) * tanHalfV
             val rowOff = oy * OUT_W
             for (ox in 0 until OUT_W) {
-                val cellDxDeg = ((ox + 0.5) / OUT_W.toDouble() - 0.5) * fov.horizontalDeg
-                val ddx = cellDxDeg - sunDxDeg
-                val inside = hypot(ddx, ddy) <= radiusDeg
+                val dx = (2.0 * ((ox + 0.5) / OUT_W.toDouble() - 0.5)) * tanHalfH
+                val invLen = 1.0 / sqrt(dx * dx + dy * dy + 1.0)
+                // Unit camera ray (dx, dy, -1) * invLen dotted with unit sun vector in device coords
+                val cosAng = (dx * sunDevX + dy * sunDevY - sunDevZ) * invLen
+                val inside = cosAng >= cosHaloThreshold
                 sunHaloMask[rowOff + ox] = inside
                 if (inside) anyMarked = true
             }

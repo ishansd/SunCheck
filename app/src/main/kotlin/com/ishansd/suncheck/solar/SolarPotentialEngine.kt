@@ -43,10 +43,13 @@ object SolarPotentialEngine {
         val effectiveHorizon = horizon.raisedBy(standRaiseMeters, obstacleDistanceMeters)
         val tiltDeg = SolarAstronomy.optimalTiltDeg(location.latitudeDeg)
         val panelAzDeg = SolarAstronomy.optimalAzimuthDeg(location.latitudeDeg)
-        val svf = SolarAstronomy.skyViewFactor(effectiveHorizon)
+        val horizontalSvf = SolarAstronomy.skyViewFactor(effectiveHorizon)
+        val panelSvf = SolarAstronomy.tiltedSkyViewFactor(effectiveHorizon, tiltDeg, panelAzDeg)
 
         // Sector loss accumulators (8 compass sectors, 45° each)
         val sectorLossWh = DoubleArray(8)
+        val sectorTreeLossWh = DoubleArray(8)
+        val sectorBldgLossWh = DoubleArray(8)
         val sectorMonthLoss = Array(8) { DoubleArray(12) }
         val sectorEarliestHour = DoubleArray(8) { 24.0 }
         val sectorLatestHour = DoubleArray(8) { 0.0 }
@@ -63,26 +66,25 @@ object SolarPotentialEngine {
             var monthIdealDayWh = 0.0
             var monthShadedDayWh = 0.0
 
-            var solarHour = 5.0
-            while (solarHour <= 19.0) {
+            var solarHour = 2.0
+            while (solarHour <= 22.0) {
                 val sun = SolarAstronomy.sunPositionSolarTime(location.latitudeDeg, doy, solarHour)
                 if (sun.elevationDeg > 1.0) {
                     val (dni, dhi) = SolarAstronomy.clearSkyIrradiance(sun.elevationDeg, doy)
                     val cosAoi = SolarAstronomy.cosAngleOfIncidence(sun, tiltDeg, panelAzDeg)
                     val directPoa = dni * cosAoi
-                    // Liu-Jordan isotropic sky diffuse + small ground reflection
+                    // Liu-Jordan isotropic sky diffuse on tilted panel
                     val tiltFactor = (1.0 + kotlin.math.cos(Math.toRadians(tiltDeg))) / 2.0
                     val diffusePoa = dhi * tiltFactor
 
                     val idealPoa = directPoa + diffusePoa
                     val isBlocked = effectiveHorizon.isBlockedAt(sun.azimuthDeg, sun.elevationDeg)
 
-                    // Shaded direct beam drops to 0 (with realistic string-mismatch bypass penalty),
-                    // while diffuse sky light scales by Sky View Factor.
+                    // Direct beam drops to 0 when blocked; diffuse sky scales by tilted-panel Sky View Factor
                     val actualPoa = if (isBlocked) {
-                        diffusePoa * svf
+                        diffusePoa * panelSvf
                     } else {
-                        directPoa + diffusePoa * svf
+                        directPoa + diffusePoa * panelSvf
                     }
 
                     val idealStepWh = idealPoa * stepHours
@@ -95,8 +97,18 @@ object SolarPotentialEngine {
                         val sector = (((sun.azimuthDeg + 22.5) % 360.0) / 45.0).toInt().coerceIn(0, 7)
                         sectorLossWh[sector] += lossWh
                         sectorMonthLoss[sector][m] += lossWh
-                        if (solarHour < sectorEarliestHour[sector]) sectorEarliestHour[sector] = solarHour
-                        if (solarHour > sectorLatestHour[sector]) sectorLatestHour[sector] = solarHour
+                        val ab = HorizonProfile.azimuthToBin(sun.azimuthDeg)
+                        val eb = (sun.elevationDeg / HorizonProfile.ELEV_STEP_DEG).toInt()
+                            .coerceIn(0, HorizonProfile.ELEV_BINS - 1)
+                        when (effectiveHorizon.cellObstructionKind(ab, eb)) {
+                            ObstructionKind.TREE -> sectorTreeLossWh[sector] += lossWh
+                            ObstructionKind.BUILDING -> sectorBldgLossWh[sector] += lossWh
+                            ObstructionKind.NONE -> Unit
+                        }
+                        if (lossWh > 1.0) {
+                            if (solarHour < sectorEarliestHour[sector]) sectorEarliestHour[sector] = solarHour
+                            if (solarHour > sectorLatestHour[sector]) sectorLatestHour[sector] = solarHour
+                        }
                     }
                 }
                 solarHour += stepHours
@@ -148,7 +160,13 @@ object SolarPotentialEngine {
             if (lossPct >= 2) {
                 val (dirName, shortCode) = SECTOR_NAMES[worstSector]
                 val peakElev = peakElevationInSector(effectiveHorizon, worstSector)
-                val dominantKind = dominantKindInSector(effectiveHorizon, worstSector)
+                val dominantKind = when {
+                    sectorTreeLossWh[worstSector] > sectorBldgLossWh[worstSector] && sectorTreeLossWh[worstSector] > 0.0 ->
+                        ObstructionKind.TREE
+                    sectorBldgLossWh[worstSector] > 0.0 ->
+                        ObstructionKind.BUILDING
+                    else -> dominantKindInSector(effectiveHorizon, worstSector)
+                }
                 val worstMonths = formatWorstMonths(sectorMonthLoss[worstSector])
                 val timeWindow = "${formatHour(sectorEarliestHour[worstSector])}–${formatHour(sectorLatestHour[worstSector])}"
                 ShadowCulprit(
@@ -167,11 +185,14 @@ object SolarPotentialEngine {
             null
         }
 
-        // Northern vs Southern hemisphere seasonal averages
+        // Northern vs Southern hemisphere seasonal averages (symmetric around June 21 & Dec 21 solstices)
         val winterIndices = if (location.latitudeDeg >= 0.0) listOf(10, 11, 0) else listOf(4, 5, 6)
-        val summerIndices = if (location.latitudeDeg >= 0.0) listOf(3, 4, 5) else listOf(10, 11, 0)
+        val summerIndices = if (location.latitudeDeg >= 0.0) listOf(4, 5, 6) else listOf(10, 11, 0)
         val winterSunPct = winterIndices.map { monthlyStats[it].sunAccessPercent }.average().roundToInt()
         val summerSunPct = summerIndices.map { monthlyStats[it].sunAccessPercent }.average().roundToInt()
+
+        val summerDoy = SolarAstronomy.summerSolsticeDoy(location.latitudeDeg)
+        val winterDoy = SolarAstronomy.winterSolsticeDoy(location.latitudeDeg)
 
         return SolarReport(
             solarScore = solarScore,
@@ -183,15 +204,15 @@ object SolarPotentialEngine {
             systemSizeKw = systemSizeKw,
             optimalTiltDeg = tiltDeg.roundToInt(),
             optimalFacing = if (location.latitudeDeg >= 0.0) "South" else "North",
-            skyViewFactorPercent = (svf * 100.0).roundToInt(),
+            skyViewFactorPercent = (horizontalSvf * 100.0).roundToInt(),
             primaryCulprit = primaryCulprit,
             monthlyStats = monthlyStats,
             winterSunPercent = winterSunPct,
             summerSunPercent = summerSunPct,
             effectiveHorizon = effectiveHorizon,
-            summerArc = SolarAstronomy.daySunArc(location.latitudeDeg, 172),
+            summerArc = SolarAstronomy.daySunArc(location.latitudeDeg, summerDoy),
             equinoxArc = SolarAstronomy.daySunArc(location.latitudeDeg, 80),
-            winterArc = SolarAstronomy.daySunArc(location.latitudeDeg, 355)
+            winterArc = SolarAstronomy.daySunArc(location.latitudeDeg, winterDoy)
         )
     }
 
@@ -244,22 +265,39 @@ object SolarPotentialEngine {
     private fun formatWorstMonths(monthLoss: DoubleArray): String {
         val maxLoss = monthLoss.maxOrNull() ?: 0.0
         if (maxLoss <= 0.0) return "Year-round"
-        val significant = monthLoss.indices.filter { monthLoss[it] >= maxLoss * 0.55 }
-        if (significant.size >= 9) return "Year-round"
-        if (significant.isEmpty()) return "Winter"
-        // Handle Nov-Dec-Jan wrap cleanly
-        if (significant.contains(11) && significant.contains(0)) {
-            val start = significant.firstOrNull { it >= 8 } ?: 11
-            val end = significant.lastOrNull { it <= 3 } ?: 0
-            return "${MONTH_NAMES[start]}–${MONTH_NAMES[end]}"
+        val significant = BooleanArray(12) { monthLoss[it] >= maxLoss * 0.55 }
+        val sigCount = significant.count { it }
+        if (sigCount >= 9) return "Year-round"
+        if (sigCount == 0) return "Winter"
+
+        // Find the longest contiguous circular run of significant months (handles Nov-Jan wrap & bimodal splits)
+        val runs = mutableListOf<Pair<Int, Int>>() // (start, length)
+        var i = 0
+        while (i < 12) {
+            if (!significant[i]) {
+                i++
+                continue
+            }
+            val start = i
+            while (i < 12 && significant[i]) i++
+            runs.add(start to (i - start))
         }
-        val first = MONTH_NAMES[significant.first()]
-        val last = MONTH_NAMES[significant.last()]
-        return if (first == last) first else "$first–$last"
+        // Merge wrap-around run (e.g. Nov-Dec + Jan-Feb)
+        if (runs.size >= 2 && runs.first().first == 0 && (runs.last().first + runs.last().second) == 12) {
+            val wrapped = runs.last().first to (runs.last().second + runs.first().second)
+            runs.removeAt(runs.lastIndex)
+            runs.removeAt(0)
+            runs.add(0, wrapped)
+        }
+
+        return runs.joinToString(", ") { (start, len) ->
+            val end = (start + len - 1) % 12
+            if (len == 1) MONTH_NAMES[start] else "${MONTH_NAMES[start]}–${MONTH_NAMES[end]}"
+        }
     }
 
     private fun formatHour(hour24: Double): String {
-        val clamped = hour24.coerceIn(5.0, 19.0)
+        val clamped = hour24.coerceIn(2.0, 22.0)
         val totalMin = (clamped * 60.0).roundToInt()
         val h = (totalMin / 60) % 24
         val m = (totalMin % 60 / 15) * 15

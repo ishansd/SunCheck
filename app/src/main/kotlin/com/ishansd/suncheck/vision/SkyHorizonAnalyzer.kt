@@ -36,6 +36,8 @@ data class SkyOverlayFrame(
     val horizonYNormalized: FloatArray,
     val clearSkyRatio: Float,
     val mask2d: ByteArray? = null,
+    /** Uncontoured 2D semantic mask (codes 0/1/3 only) for exact boundary fusion into the sky dome. */
+    val rawMask2d: ByteArray? = null,
     val maskWidth: Int = 0,
     val maskHeight: Int = 0,
     val columnKinds: ByteArray? = null,
@@ -58,6 +60,7 @@ data class SkyOverlayFrame(
             maskWidth == other.maskWidth &&
             maskHeight == other.maskHeight &&
             (mask2d?.contentEquals(other.mask2d) ?: (other.mask2d == null)) &&
+            (rawMask2d?.contentEquals(other.rawMask2d) ?: (other.rawMask2d == null)) &&
             (columnKinds?.contentEquals(other.columnKinds) ?: (other.columnKinds == null))
     }
 
@@ -70,6 +73,7 @@ data class SkyOverlayFrame(
         result = 31 * result + maskWidth
         result = 31 * result + maskHeight
         result = 31 * result + (mask2d?.contentHashCode() ?: 0)
+        result = 31 * result + (rawMask2d?.contentHashCode() ?: 0)
         result = 31 * result + (columnKinds?.contentHashCode() ?: 0)
         return result
     }
@@ -245,7 +249,7 @@ object SkyHorizonEngine {
         // Record from slight downward tilt all the way up to straight zenith (+90° ceiling/sky)
         if (pose.pitchDeg < -25f || pose.pitchDeg > 90f) return current
 
-        val mask2d = overlay.mask2d
+        val mask2d = overlay.rawMask2d ?: overlay.mask2d
         if (mask2d != null && overlay.maskWidth > 0 && overlay.maskHeight > 0 &&
             mask2d.size >= overlay.maskWidth * overlay.maskHeight
         ) {
@@ -282,8 +286,9 @@ object SkyHorizonEngine {
 
             val dxDeg = uNorm * fov.horizontalDeg
             val dyDeg = vNorm * fov.verticalDeg
-            val worldDeltaAz = dxDeg * cosR - dyDeg * sinR
-            val worldDeltaEl = dxDeg * sinR + dyDeg * cosR
+            // Exact screen-to-world unroll for clockwise rollDeg (matches buildEnuRotationMatrix)
+            val worldDeltaAz = dxDeg * cosR + dyDeg * sinR
+            val worldDeltaEl = -dxDeg * sinR + dyDeg * cosR
 
             val pitchScale = max(0.35, cos(Math.toRadians(pose.pitchDeg.toDouble())))
             val worldAz = ((pose.azimuthDeg + azimuthOffsetDeg + worldDeltaAz / pitchScale) % 360.0 + 360.0) % 360.0
@@ -423,16 +428,25 @@ object SkyHorizonEngine {
                 if (sum == 0) continue
 
                 touchedAny = true
-                val frameIsSky = (s >= t && s >= b)
-                val frameObsCell = if (t >= b) HorizonProfile.DOME_TREE else HorizonProfile.DOME_BUILDING
+                // True sky majority against combined tree + building obstruction votes
+                val obsVotes = t + b
+                val frameIsSky = s >= obsVotes
+                val frameObsCell = if (t > b) HorizonProfile.DOME_TREE else HorizonProfile.DOME_BUILDING
 
                 val prevConf = newConf[idx].toInt()
                 val updatedConf = (prevConf + if (frameIsSky) skyStep else obsStep).coerceIn(-4, 4)
                 newConf[idx] = updatedConf.toByte()
 
+                val existingCell = newDome[idx]
                 newDome[idx] = when {
                     updatedConf > 0 -> HorizonProfile.DOME_SKY
-                    updatedConf < 0 -> frameObsCell
+                    updatedConf < 0 -> when {
+                        // Only update obstruction type when this frame actually observed obstruction votes;
+                        // never mutate a confirmed DOME_BUILDING into DOME_TREE on a pure-sky jitter frame!
+                        !frameIsSky && obsVotes > 0 -> frameObsCell
+                        existingCell == HorizonProfile.DOME_TREE || existingCell == HorizonProfile.DOME_BUILDING -> existingCell
+                        else -> frameObsCell
+                    }
                     else -> if (frameIsSky) HorizonProfile.DOME_SKY else frameObsCell
                 }
             }
@@ -440,13 +454,10 @@ object SkyHorizonEngine {
             if (!touchedAny) continue
             newMask[az] = true
 
-            // Determine whether the highest visible edge at this azimuth saw clear SKY or a WALL/ROOF
+            // Use the temporally filtered top cell (respecting domeConfidence) so a single glared frame
+            // cannot flip inferred sky/wall above a locked-in cell!
             val topCell = newDome[base + topEl]
-            val topIsSky = if (topSkyVotes[az] + topBlockedVotes[az] > 0) {
-                topSkyVotes[az] > topBlockedVotes[az]
-            } else {
-                topCell == HorizonProfile.DOME_SKY
-            }
+            val topIsSky = topCell == HorizonProfile.DOME_SKY
 
             // Propagate above the camera's top edge up to 90° zenith WITHOUT crossing explicit ceilings/skies
             for (eb in (topEl + 1) until HorizonProfile.ELEV_BINS) {

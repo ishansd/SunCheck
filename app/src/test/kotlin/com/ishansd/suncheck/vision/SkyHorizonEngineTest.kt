@@ -344,4 +344,52 @@ class SkyHorizonEngineTest {
         assertTrue("Overhead zenith at 85° South must be blocked", profile.isBlockedAt(180.0, 85.0))
         assertTrue("Overhead ceiling at 70° East must be explicitly observed", profile.isExplicitlyObserved(HorizonProfile.azimuthToBin(90.0), 14))
     }
+
+    @Test
+    fun temporalVotingNeverMutatesLockedBuildingIntoTreeOnSkyJitter() {
+        val w = 64
+        val h = 64
+        val wallOverlay = NeuralSkyMaskProcessor.fromAde20kClassMap(IntArray(w * h) { 1 }, w, h)
+        val skyOverlay = NeuralSkyMaskProcessor.fromAde20kClassMap(IntArray(w * h) { 2 }, w, h)
+        val pose = CameraPose(azimuthDeg = 180f, pitchDeg = 15f, rollDeg = 0f, hasSensor = true)
+        val fov = CameraFov(horizontalDeg = 52f, verticalDeg = 66f)
+
+        var profile = HorizonProfile.empty()
+        // Lock in DOME_BUILDING across 2 frames (confidence = -4)
+        profile = SkyHorizonEngine.fuseHorizonIntoProfile(profile, wallOverlay, pose, fov)
+        profile = SkyHorizonEngine.fuseHorizonIntoProfile(profile, wallOverlay, pose, fov)
+        val ab = HorizonProfile.azimuthToBin(180.0)
+        assertTrue("Wall should be DOME_BUILDING", profile.cellAt(ab, 3) == HorizonProfile.DOME_BUILDING)
+
+        // Single pure-sky jitter frame nudges conf -4 -> -2: cell MUST stay DOME_BUILDING, NOT DOME_TREE!
+        profile = SkyHorizonEngine.fuseHorizonIntoProfile(profile, skyOverlay, pose, fov)
+        assertTrue(
+            "Pure-sky jitter must never mutate locked DOME_BUILDING into DOME_TREE (got ${profile.cellAt(ab, 3)})",
+            profile.cellAt(ab, 3) == HorizonProfile.DOME_BUILDING
+        )
+    }
+
+    @Test
+    fun fallbackYuvRollSignProjectsRightSideLowerWhenRolledClockwise() {
+        // Horizontal line at center of screen (normY = 0.5) when phone faces North (0°), Pitch=20°, Roll=+20° clockwise:
+        // Right side of screen dips downward in world elevation, so East-of-North (az ~ 15°) must have LOWER elevation
+        // than West-of-North (az ~ 345°)!
+        val flatHorizon = SkyOverlayFrame(
+            horizonYNormalized = FloatArray(SkyHorizonEngine.COLUMNS) { 0.5f },
+            clearSkyRatio = 0.5f,
+            mask2d = null
+        )
+        val profile = SkyHorizonEngine.fuseHorizonIntoProfile(
+            current = HorizonProfile.empty(),
+            overlay = flatHorizon,
+            pose = CameraPose(azimuthDeg = 0f, pitchDeg = 20f, rollDeg = 20f, hasSensor = true),
+            fov = CameraFov(horizontalDeg = 52f, verticalDeg = 66f)
+        )
+        val rightEl = profile.elevationAt(15.0)
+        val leftEl = profile.elevationAt(345.0)
+        assertTrue(
+            "Clockwise +20° roll must dip right side (15°: $rightEl°) BELOW left side (345°: $leftEl°)",
+            rightEl < leftEl - 4.0
+        )
+    }
 }

@@ -213,13 +213,18 @@ fun ResultScreen(
 
                 if (!state.isDemoScan && state.solarArcCoverage < 0.85f) {
                     val covPct = (state.solarArcCoverage * 100f).roundToInt()
+                    val arcLabel = if (state.effectiveLocation.latitudeDeg >= 0.0) {
+                        "East–South–West"
+                    } else {
+                        "East–North–West"
+                    }
                     Surface(
                         color = Color(0xFFFEF3C7),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "Partial scan ($covPct% of East–South–West path). Rescan the full sun arc for best accuracy.",
+                            text = "Partial scan ($covPct% of $arcLabel path). Rescan the full sun arc for best accuracy.",
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFF92400E),
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -500,7 +505,7 @@ fun ResultScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    listOf("6 AM", "9 AM", "12 PM", "3 PM", "6 PM").forEach {
+                    listOf("5 AM", "8 AM", "12 PM", "4 PM", "7 PM").forEach {
                         Text(
                             text = it,
                             style = MaterialTheme.typography.labelSmall,
@@ -673,14 +678,16 @@ private fun HorizonVsSunChart(
     modifier: Modifier = Modifier
 ) {
     val summerWithHours = androidx.compose.runtime.remember(latitudeDeg) {
-        SolarAstronomy.daySunArcWithHours(latitudeDeg, 172, stepMinutes = 15)
+        val doy = SolarAstronomy.summerSolsticeDoy(latitudeDeg)
+        SolarAstronomy.daySunArcWithHours(latitudeDeg, doy, stepMinutes = 15)
     }
     val winterWithHours = androidx.compose.runtime.remember(latitudeDeg) {
-        SolarAstronomy.daySunArcWithHours(latitudeDeg, 355, stepMinutes = 15)
+        val doy = SolarAstronomy.winterSolsticeDoy(latitudeDeg)
+        SolarAstronomy.daySunArcWithHours(latitudeDeg, doy, stepMinutes = 15)
     }
-    val timeCols = 48 // 15-minute columns across 6 AM..6 PM
-    val startHour = 6.0
-    val endHour = 18.0
+    val timeCols = 56 // 15-minute columns across 5:00 AM .. 7:00 PM (14 hours)
+    val startHour = 5.0
+    val endHour = 19.0
     val spanHours = endHour - startHour
     val timeColSuns = androidx.compose.runtime.remember(latitudeDeg) {
         val monthMidDoy = intArrayOf(15, 46, 74, 105, 135, 166, 196, 227, 258, 288, 319, 349)
@@ -698,8 +705,8 @@ private fun HorizonVsSunChart(
         val h = size.height
 
         fun hourToX(hour: Double): Float? {
-            if (hour < startHour - 0.25 || hour > endHour + 0.25) return null
-            return (((hour - startHour) / spanHours) * w).toFloat().coerceIn(0f, w)
+            if (hour < startHour || hour > endHour) return null
+            return (((hour - startHour) / spanHours) * w).toFloat()
         }
 
         fun elToY(elDeg: Double): Float = (h * (1.0 - (elDeg.coerceIn(0.0, 90.0) / 90.0))).toFloat()
@@ -715,37 +722,89 @@ private fun HorizonVsSunChart(
             )
         }
 
-        // Draw 2D Sky Dome obstructions mapped to exact Time of Day (6 AM..6 PM) x Elevation (0°..90°).
-        // For each (hour, elevation), picks the solar azimuth where the sun actually passes at that hour
-        // & height across the year, so every point on the Summer & Winter arcs aligns with its exact dome cell!
+        // Draw 2D Sky Dome obstructions mapped to exact Time of Day (5 AM..7 PM) x Elevation (0°..90°).
+        // Bounded to the sun's actual annual elevation envelope at each hour (plus ground below winter arc),
+        // and aggregates all months passing through a tropical double-valued (hour, el) cell so opposite
+        // North/South summer/autumn visits never cause false 160° azimuth jumps.
         val elBins = HorizonProfile.ELEV_BINS
         val cellW = w / timeCols.toFloat()
         val cellH = h / elBins.toFloat()
 
         for (c in 0 until timeCols) {
             val monthSuns = timeColSuns[c]
-            val x0 = c * cellW
+            var minDayEl = 90.0
+            var maxDayEl = -1.0
+            for (sun in monthSuns) {
+                if (sun.elevationDeg > 0.0) {
+                    if (sun.elevationDeg < minDayEl) minDayEl = sun.elevationDeg
+                    if (sun.elevationDeg > maxDayEl) maxDayEl = sun.elevationDeg
+                }
+            }
+            if (maxDayEl <= 0.0) continue
 
+            val x0 = c * cellW
             for (eb in 0 until elBins) {
                 val elMid = (eb + 0.5) * HorizonProfile.ELEV_STEP_DEG
-                // Find the month whose sun at this hour is closest to elMid
-                var bestSun = monthSuns[2] // equinox fallback
-                var bestDiff = Double.MAX_VALUE
-                for (sun in monthSuns) {
-                    val diff = kotlin.math.abs(sun.elevationDeg - elMid)
-                    if (diff < bestDiff) {
-                        bestDiff = diff
-                        bestSun = sun
+                // Do not extrapolate obstructions far above the highest annual sun height at this hour
+                if (elMid > maxDayEl + 10.0) continue
+
+                var matchedMonths = 0
+                var blockedMonths = 0
+                var treeBlocked = 0
+                var bldgBlocked = 0
+
+                if (elMid >= minDayEl - 5.0) {
+                    // Check every month whose sun at this hour passes within ±7.5° of elMid
+                    for (sun in monthSuns) {
+                        if (sun.elevationDeg > 0.0 && kotlin.math.abs(sun.elevationDeg - elMid) <= 7.5) {
+                            matchedMonths++
+                            val ab = HorizonProfile.azimuthToBin(sun.azimuthDeg)
+                            if (report.effectiveHorizon.isCellBlocked(ab, eb)) {
+                                blockedMonths++
+                                if (report.effectiveHorizon.cellObstructionKind(ab, eb) == ObstructionKind.TREE) {
+                                    treeBlocked++
+                                } else {
+                                    bldgBlocked++
+                                }
+                            }
+                        }
                     }
                 }
-                val ab = HorizonProfile.azimuthToBin(bestSun.azimuthDeg)
-                if (!report.effectiveHorizon.isCellBlocked(ab, eb)) continue
 
+                // Below the lowest seasonal curve (down to 0° horizon) or if no month within ±7.5°,
+                // use the single month closest in elevation to keep ground-rising walls continuous
+                if (matchedMonths == 0) {
+                    var bestSun = monthSuns[2]
+                    var bestDiff = Double.MAX_VALUE
+                    for (sun in monthSuns) {
+                        if (sun.elevationDeg <= 0.0) continue
+                        val diff = kotlin.math.abs(sun.elevationDeg - elMid)
+                        if (diff < bestDiff) {
+                            bestDiff = diff
+                            bestSun = sun
+                        }
+                    }
+                    val ab = HorizonProfile.azimuthToBin(bestSun.azimuthDeg)
+                    if (report.effectiveHorizon.isCellBlocked(ab, eb)) {
+                        matchedMonths = 1
+                        blockedMonths = 1
+                        if (report.effectiveHorizon.cellObstructionKind(ab, eb) == ObstructionKind.TREE) {
+                            treeBlocked = 1
+                        } else {
+                            bldgBlocked = 1
+                        }
+                    }
+                }
+
+                if (blockedMonths == 0) continue
+
+                // Scale opacity slightly if only part of the year is blocked in a tropical double-valued cell
+                val blockFrac = (blockedMonths.toFloat() / matchedMonths.coerceAtLeast(1)).coerceIn(0.45f, 1f)
                 val yTop = h - (eb + 1) * cellH
-                val kind = report.effectiveHorizon.cellObstructionKind(ab, eb)
-                val fillColor = when (kind) {
-                    ObstructionKind.TREE -> Color(0xFFB45309).copy(alpha = 0.82f)
-                    ObstructionKind.BUILDING, ObstructionKind.NONE -> Color(0xFF1E293B).copy(alpha = 0.84f)
+                val fillColor = if (treeBlocked > bldgBlocked) {
+                    Color(0xFFB45309).copy(alpha = 0.82f * blockFrac)
+                } else {
+                    Color(0xFF1E293B).copy(alpha = 0.84f * blockFrac)
                 }
                 drawRect(
                     color = fillColor,
@@ -755,12 +814,16 @@ private fun HorizonVsSunChart(
             }
         }
 
-        // Draw Summer & Winter Sun Arcs by exact Time of Day
+        // Draw Summer & Winter Sun Arcs by exact Time of Day (cleanly skipped outside 5 AM..7 PM)
         fun drawSunCurve(arc: List<Pair<Double, SunAngle>>, color: Color, dashed: Boolean) {
             val path = Path()
             var started = false
             for ((hr, pt) in arc) {
-                val x = hourToX(hr) ?: continue
+                val x = hourToX(hr)
+                if (x == null) {
+                    started = false
+                    continue
+                }
                 val y = elToY(pt.elevationDeg)
                 if (!started) {
                     path.moveTo(x, y)

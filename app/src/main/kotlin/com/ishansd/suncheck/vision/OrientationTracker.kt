@@ -200,22 +200,31 @@ class OrientationTracker(private val context: Context) {
 
         var initialized = false
         val alpha = 0.25f
+        var cachedLatKey = Int.MIN_VALUE
+        var cachedLonKey = Int.MIN_VALUE
+        var cachedDeclination = 0.0
 
         val listener = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
                 SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
 
                 val loc = locationProvider()
-                val declination = runCatching {
-                    GeomagneticField(
-                        loc.latitudeDeg.toFloat(),
-                        loc.longitudeDeg.toFloat(),
-                        0f,
-                        System.currentTimeMillis()
-                    ).declination
-                }.getOrDefault(0f)
+                val latKey = (loc.latitudeDeg * 10.0).toInt()
+                val lonKey = (loc.longitudeDeg * 10.0).toInt()
+                if (latKey != cachedLatKey || lonKey != cachedLonKey) {
+                    cachedLatKey = latKey
+                    cachedLonKey = lonKey
+                    cachedDeclination = runCatching {
+                        GeomagneticField(
+                            loc.latitudeDeg.toFloat(),
+                            loc.longitudeDeg.toFloat(),
+                            0f,
+                            System.currentTimeMillis()
+                        ).declination.toDouble()
+                    }.getOrDefault(0.0)
+                }
 
-                val trueR = CameraPose.applyDeclinationToEnuMatrix(rotMatrix, declination.toDouble())
+                val trueR = CameraPose.applyDeclinationToEnuMatrix(rotMatrix, cachedDeclination)
 
                 // Smooth the 3x3 rotation matrix directly (gimbal-lock free even at 90° zenith!)
                 // and re-orthonormalize via Gram-Schmidt on columns.
@@ -237,11 +246,12 @@ class OrientationTracker(private val context: Context) {
                 val horiz = sqrt(fx * fx + fy * fy)
                 val pitchDeg = Math.toDegrees(atan2(fz, horiz)).coerceIn(-90.0, 90.0)
 
-                // Near zenith (> 85°), derive azimuth from -y_dev (the direction the top of screen leans from)
+                // Near zenith (> 85°) or nadir (< -85°), derive azimuth from ±y_dev consistently
                 val azDeg = if (horiz > 0.08) {
                     ((Math.toDegrees(atan2(fx, fy)) % 360.0) + 360.0) % 360.0
                 } else {
-                    ((Math.toDegrees(atan2(-smoothR[1].toDouble(), -smoothR[4].toDouble())) % 360.0) + 360.0) % 360.0
+                    val sign = if (fz >= 0.0) -1.0 else 1.0
+                    ((Math.toDegrees(atan2(sign * smoothR[1].toDouble(), sign * smoothR[4].toDouble())) % 360.0) + 360.0) % 360.0
                 }
 
                 SensorManager.remapCoordinateSystem(
