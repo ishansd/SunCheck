@@ -89,6 +89,7 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.tan
 
 @Composable
 fun ScannerScreen(
@@ -422,28 +423,49 @@ fun ScannerScreen(
                             Text("Use Sky", color = Color.Black, fontWeight = FontWeight.Bold)
                         }
                     } else {
-                        HorizonCoverageRing(
+                        LiveSkyDomeRadar(
                             horizon = state.horizon,
                             currentAzimuthDeg = state.effectiveAzimuthDeg,
-                            modifier = Modifier.size(56.dp)
+                            currentPitchDeg = state.pose.pitchDeg,
+                            modifier = Modifier.size(66.dp)
                         )
-                        val pct = (state.solarArcCoverage * 100f).roundToInt()
+                        val horizonPct = (state.solarArcCoverage * 100f).roundToInt()
+                        val upperPct = (state.upperDomeCoverage * 100f).roundToInt()
+                        val phase2 = horizonPct >= 75 && upperPct < 55
+                        val allDone = horizonPct >= 75 && upperPct >= 55
                         Column(modifier = Modifier.weight(1f)) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = if (pct < 85) {
-                                        "Slowly turn in a circle ($pct%)"
-                                    } else {
-                                        "Great scan! Ready for your score"
+                                    text = when {
+                                        allDone -> "Full Sky Dome Ready ✓"
+                                        phase2 -> "Step 2: Tilt UP ↑ ($upperPct%)"
+                                        else -> "Step 1: Horizon ($horizonPct%)"
                                     },
-                                    color = if (pct < 85) Color.White else Color(0xFF4ADE80),
+                                    color = when {
+                                        allDone -> Color(0xFF4ADE80)
+                                        phase2 -> SunGold
+                                        else -> Color.White
+                                    },
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold
                                 )
-                                if (state.isAiModelReady) {
+                                if (phase2 && state.pose.pitchDeg < 35f) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = SunAmber.copy(alpha = 0.85f)
+                                    ) {
+                                        Text(
+                                            text = "↑ Tilt Up",
+                                            color = Color.Black,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                } else if (state.isAiModelReady) {
                                     Surface(
                                         shape = RoundedCornerShape(6.dp),
                                         color = LeafGreen.copy(alpha = 0.35f)
@@ -474,8 +496,12 @@ fun ScannerScreen(
                             }
                             Text(
                                 text = when {
+                                    allDone ->
+                                        "Horizon & overhead sky captured! Tap See My Solar Score."
+                                    phase2 ->
+                                        "Tilt ~50° up & pan to check balcony roof or high trees (or finish now if open sky)."
                                     state.isAiModelReady && (state.overlayFrame?.clearSkyRatio ?: 1f) < 0.05f ->
-                                        "Wall/roof blocks top — tilt up if sky is above, or keep turning."
+                                        "Wall/roof blocks view — tilt up if sky is above, or keep turning."
                                     state.isAiModelReady ->
                                         "Sweep East → South → West. Green = Sky • Amber = Trees • Red = Walls/Roofs."
                                     else ->
@@ -654,21 +680,20 @@ private fun SkyArOverlayCanvas(
             )
         }
 
-        // 2. Project Summer (Jun 21) & Winter (Dec 21) sun paths into camera view
+        // 2. Project Summer (Jun 21) & Winter (Dec 21) sun paths via exact 3x3 rotation matrix
         if (pose.hasSensor) {
-            val camAz = ((pose.azimuthDeg + azimuthOffsetDeg) % 360f + 360f) % 360f
             drawProjectedSunArc(
                 arc = summerArc,
-                camAzDeg = camAz,
-                camPitchDeg = pose.pitchDeg,
+                pose = pose,
+                azimuthOffsetDeg = azimuthOffsetDeg,
                 fov = fov,
                 color = SunGold.copy(alpha = 0.9f),
                 dashed = false
             )
             drawProjectedSunArc(
                 arc = winterArc,
-                camAzDeg = camAz,
-                camPitchDeg = pose.pitchDeg,
+                pose = pose,
+                azimuthOffsetDeg = azimuthOffsetDeg,
                 fov = fov,
                 color = Color(0xFFFB923C).copy(alpha = 0.95f),
                 dashed = true
@@ -695,25 +720,43 @@ private fun SkyArOverlayCanvas(
 
 private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawProjectedSunArc(
     arc: List<SunAngle>,
-    camAzDeg: Float,
-    camPitchDeg: Float,
+    pose: CameraPose,
+    azimuthOffsetDeg: Float,
     fov: CameraFov,
     color: Color,
     dashed: Boolean
 ) {
     if (arc.size < 2) return
+    val rMat = pose.trueNorthRotationMatrix()
+    val tanHalfH = tan(Math.toRadians(fov.horizontalDeg * 0.5))
+    val tanHalfV = tan(Math.toRadians(fov.verticalDeg * 0.5))
     val path = Path()
     var penDown = false
-    val pitchScale = cos(Math.toRadians(camPitchDeg.toDouble())).coerceAtLeast(0.35)
 
     for (pt in arc) {
-        var dAz = pt.azimuthDeg - camAzDeg
-        while (dAz > 180.0) dAz -= 360.0
-        while (dAz < -180.0) dAz += 360.0
-        val dEl = pt.elevationDeg - camPitchDeg
+        val azRad = Math.toRadians(pt.azimuthDeg - azimuthOffsetDeg)
+        val elRad = Math.toRadians(pt.elevationDeg)
+        val cosEl = cos(elRad)
+        val sx = cosEl * sin(azRad)
+        val sy = cosEl * cos(azRad)
+        val sz = sin(elRad)
 
-        val x = size.width * (0.5f + ((dAz * pitchScale) / fov.horizontalDeg).toFloat())
-        val y = size.height * (0.5f - (dEl / fov.verticalDeg).toFloat())
+        // World ENU -> Device coordinates via R^T * sun_world
+        val vx = rMat[0] * sx + rMat[3] * sy + rMat[6] * sz
+        val vy = rMat[1] * sx + rMat[4] * sy + rMat[7] * sz
+        val vz = rMat[2] * sx + rMat[5] * sy + rMat[8] * sz
+
+        // Back camera looks along -z_dev, so point is in front iff vz < -0.05
+        if (vz >= -0.05) {
+            penDown = false
+            continue
+        }
+
+        val depth = -vz
+        val uNorm = (vx / depth) / (2.0 * tanHalfH)
+        val vNorm = (vy / depth) / (2.0 * tanHalfV)
+        val x = size.width * (0.5f + uNorm.toFloat())
+        val y = size.height * (0.5f - vNorm.toFloat())
 
         val inBounds = x in -size.width * 0.4f..size.width * 1.4f &&
             y in -size.height * 0.4f..size.height * 1.4f
@@ -740,45 +783,94 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawProjectedSunArc
     )
 }
 
+/**
+ * Live mini 2D top-down Sky Dome Radar showing both:
+ * - Outer ring (0°..45°): horizon buildings & trees
+ * - Inner ring (45°..90°): overhead sky / balcony ceiling / canopy
+ * Plus a glowing gold reticle dot that moves inward toward the center as you tilt up!
+ */
 @Composable
-private fun HorizonCoverageRing(
+private fun LiveSkyDomeRadar(
     horizon: HorizonProfile,
     currentAzimuthDeg: Float,
+    currentPitchDeg: Float,
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
-        val stroke = 6.dp.toPx()
-        val radius = (size.minDimension - stroke) / 2f
-        val topLeft = Offset((size.width - radius * 2f) / 2f, (size.height - radius * 2f) / 2f)
-        val arcSize = androidx.compose.ui.geometry.Size(radius * 2f, radius * 2f)
-
-        for (i in 0 until HorizonProfile.BIN_COUNT) {
-            val startAngle = (i * 5f) - 90f
-            val color = if (horizon.scannedMask[i]) Color(0xFF4ADE80) else Color.White.copy(alpha = 0.22f)
-            drawArc(
-                color = color,
-                startAngle = startAngle,
-                sweepAngle = 4.2f,
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = stroke, cap = StrokeCap.Butt)
-            )
-        }
-
-        // Current pointing wedge
-        val rad = Math.toRadians((currentAzimuthDeg - 90f).toDouble())
+        val radius = (size.minDimension / 2f) - 2.dp.toPx()
         val cx = size.width / 2f
         val cy = size.height / 2f
-        drawLine(
+
+        // Dark sky-dome backdrop
+        drawCircle(
+            color = Color.White.copy(alpha = 0.12f),
+            radius = radius,
+            center = Offset(cx, cy)
+        )
+
+        // Draw 2D dome sectors (36 azimuth sectors x 6 radial elevation rings for crisp 60fps rendering)
+        val azStep = 2 // every 10° (2 x 5° bins)
+        val elStep = 3 // every 15° (3 x 5° bands)
+        for (az in 0 until HorizonProfile.BIN_COUNT step azStep) {
+            val azDeg = (az + 1) * HorizonProfile.BIN_STEP_DEG
+            val startAngle = (azDeg - 5.0 - 90.0).toFloat()
+            for (eb in 0 until HorizonProfile.ELEV_BINS step elStep) {
+                val cell = horizon.cellAt(az, eb + 1)
+                val color = when (cell) {
+                    HorizonProfile.DOME_SKY -> Color(0xFF4ADE80).copy(alpha = 0.85f)
+                    HorizonProfile.DOME_TREE -> Color(0xFFF59E0B).copy(alpha = 0.85f)
+                    HorizonProfile.DOME_BUILDING -> Color(0xFFEF4444).copy(alpha = 0.85f)
+                    HorizonProfile.DOME_INFERRED_SKY -> Color(0xFF4ADE80).copy(alpha = 0.22f)
+                    HorizonProfile.DOME_INFERRED_BLOCKED -> Color(0xFFEF4444).copy(alpha = 0.25f)
+                    else -> continue
+                }
+                val rOuter = radius * (1f - eb / HorizonProfile.ELEV_BINS.toFloat())
+                val rInner = radius * (1f - (eb + elStep) / HorizonProfile.ELEV_BINS.toFloat())
+                val rMid = (rOuter + rInner) / 2f
+                val bandStroke = (rOuter - rInner).coerceAtLeast(1.5f)
+                drawArc(
+                    color = color,
+                    startAngle = startAngle,
+                    sweepAngle = 10.5f,
+                    useCenter = false,
+                    topLeft = Offset(cx - rMid, cy - rMid),
+                    size = androidx.compose.ui.geometry.Size(rMid * 2f, rMid * 2f),
+                    style = Stroke(width = bandStroke, cap = StrokeCap.Butt)
+                )
+            }
+        }
+
+        // Outer rim (0° horizon) + dashed 45° ring separating Horizon vs Overhead sky
+        drawCircle(
+            color = Color.White.copy(alpha = 0.45f),
+            radius = radius,
+            center = Offset(cx, cy),
+            style = Stroke(width = 1.2.dp.toPx())
+        )
+        drawCircle(
+            color = Color.White.copy(alpha = 0.45f),
+            radius = radius * 0.5f,
+            center = Offset(cx, cy),
+            style = Stroke(
+                width = 1.dp.toPx(),
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 4f))
+            )
+        )
+
+        // Live camera pointing dot (moves inward toward center as pitch climbs 0° -> 90°)
+        val rNorm = ((90f - currentPitchDeg.coerceIn(0f, 90f)) / 90f)
+        val rad = Math.toRadians((currentAzimuthDeg - 90f).toDouble())
+        val dotX = cx + (radius * rNorm * cos(rad)).toFloat()
+        val dotY = cy + (radius * rNorm * sin(rad)).toFloat()
+        drawCircle(
+            color = Color.White,
+            radius = 5.dp.toPx(),
+            center = Offset(dotX, dotY)
+        )
+        drawCircle(
             color = SunGold,
-            start = Offset(cx, cy),
-            end = Offset(
-                cx + (radius * 0.85f * cos(rad)).toFloat(),
-                cy + (radius * 0.85f * sin(rad)).toFloat()
-            ),
-            strokeWidth = 3.dp.toPx(),
-            cap = StrokeCap.Round
+            radius = 3.2.dp.toPx(),
+            center = Offset(dotX, dotY)
         )
     }
 }

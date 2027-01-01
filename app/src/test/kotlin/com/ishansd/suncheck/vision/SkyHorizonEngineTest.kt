@@ -313,4 +313,35 @@ class SkyHorizonEngineTest {
         val bldgVal = out[24 * w + 10].toInt() and 0xFF
         assertTrue("Expected building preserved at 40, got $bldgVal", bldgVal == 40)
     }
+
+    @Test
+    fun upwardZenithScanFillsUpperSkyDomeWithoutGimbalDistortion() {
+        val w = 64
+        val h = 64
+        val ceilingOverlay = NeuralSkyMaskProcessor.fromAde20kClassMap(IntArray(w * h) { 1 }, w, h)
+        val fov = CameraFov(horizontalDeg = 52f, verticalDeg = 66f)
+
+        var profile = HorizonProfile.empty()
+        // Pan at +60° upward tilt across East, South, West -> directly paints 45°..90° upper dome!
+        for (az in listOf(90f, 150f, 210f, 270f)) {
+            profile = SkyHorizonEngine.fuseHorizonIntoProfile(
+                current = profile,
+                overlay = ceilingOverlay,
+                pose = CameraPose(azimuthDeg = az, pitchDeg = 60f, rollDeg = 0f, hasSensor = true),
+                fov = fov
+            )
+        }
+        // Plus straight-up +88° zenith shot (testing zero gimbal singularity!)
+        profile = SkyHorizonEngine.fuseHorizonIntoProfile(
+            current = profile,
+            overlay = ceilingOverlay,
+            pose = CameraPose(azimuthDeg = 180f, pitchDeg = 88f, rollDeg = 0f, hasSensor = true),
+            fov = fov
+        )
+
+        val upperCov = profile.upperDomeCoverageFraction(12.97)
+        assertTrue("Expected substantial direct upper-dome coverage (> 0.60), got $upperCov", upperCov > 0.60f)
+        assertTrue("Overhead zenith at 85° South must be blocked", profile.isBlockedAt(180.0, 85.0))
+        assertTrue("Overhead ceiling at 70° East must be explicitly observed", profile.isExplicitlyObserved(HorizonProfile.azimuthToBin(90.0), 14))
+    }
 }

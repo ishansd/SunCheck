@@ -175,6 +175,39 @@ data class HorizonProfile(
     val totalCoverageFraction: Float
         get() = scannedMask.count { it }.toFloat() / BIN_COUNT.toFloat()
 
+    /** Returns true if cell ([azBin], [elBin]) was directly observed by the camera (not merely inferred). */
+    fun isExplicitlyObserved(azBin: Int, elBin: Int): Boolean {
+        val c = cellAt(azBin, elBin)
+        return c == DOME_SKY || c == DOME_TREE || c == DOME_BUILDING
+    }
+
+    /**
+     * Fraction of the upper sky hemisphere (45°..90° elevation) along the primary solar arc
+     * that has been directly photographed by tilting the phone upward (0..1).
+     */
+    fun upperDomeCoverageFraction(latitudeDeg: Double): Float {
+        var total = 0
+        var direct = 0
+        for (az in 0 until BIN_COUNT) {
+            val azDeg = az * BIN_STEP_DEG
+            val inArc = if (latitudeDeg >= 0.0) {
+                azDeg in 60.0..300.0
+            } else {
+                azDeg <= 120.0 || azDeg >= 240.0
+            }
+            if (!inArc) continue
+            val base = az * ELEV_BINS
+            for (eb in 9 until ELEV_BINS) { // 45°..90°
+                total++
+                val c = domeCells[base + eb]
+                if (c == DOME_SKY || c == DOME_TREE || c == DOME_BUILDING) {
+                    direct++
+                }
+            }
+        }
+        return if (total == 0) 1f else direct.toFloat() / total.toFloat()
+    }
+
     /**
      * Fraction of the primary solar arc scanned:
      * Northern hemisphere: East (60°) -> South (180°) -> West (300°).

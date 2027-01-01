@@ -73,6 +73,9 @@ data class SunCheckUiState(
 
     val solarArcCoverage: Float
         get() = horizon.solarArcCoverageFraction(effectiveLocation.latitudeDeg)
+
+    val upperDomeCoverage: Float
+        get() = horizon.upperDomeCoverageFraction(effectiveLocation.latitudeDeg)
 }
 
 class SunCheckViewModel : ViewModel() {

@@ -4,11 +4,13 @@ import androidx.camera.core.ImageProxy
 import com.ishansd.suncheck.solar.HorizonProfile
 import com.ishansd.suncheck.solar.ObstructionKind
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.math.tan
 
 /**
  * Learned appearance model of today's sky (sampled from zenith / open sky).
@@ -344,17 +346,16 @@ object SkyHorizonEngine {
         val topSkyVotes = IntArray(HorizonProfile.BIN_COUNT)
         val topBlockedVotes = IntArray(HorizonProfile.BIN_COUNT)
 
-        val rollRad = Math.toRadians(pose.rollDeg.toDouble())
-        val cosR = cos(rollRad)
-        val sinR = sin(rollRad)
+        val rMat = pose.trueNorthRotationMatrix()
+        val tanHalfH = tan(Math.toRadians(fov.horizontalDeg * 0.5))
+        val tanHalfV = tan(Math.toRadians(fov.verticalDeg * 0.5))
 
         // Ignore outermost 8% left/right borders to reduce wide-angle edge distortion
         val xStart = (mw * 0.08f).toInt().coerceAtLeast(1)
         val xEnd = (mw - xStart).coerceAtLeast(xStart + 1)
 
         for (oy in 0 until mh) {
-            val vNorm = 0.5 - (oy + 0.5) / mh.toDouble()
-            val dyDeg = vNorm * fov.verticalDeg
+            val dy = (2.0 * (0.5 - (oy + 0.5) / mh.toDouble())) * tanHalfV
             val rowOff = oy * mw
 
             for (ox in xStart until xEnd) {
@@ -365,25 +366,17 @@ object SkyHorizonEngine {
                     if (code == 2) continue
                 }
 
-                val uNorm = (ox + 0.5) / mw.toDouble() - 0.5
-                val dxDeg = uNorm * fov.horizontalDeg
-                val worldDeltaAz = dxDeg * cosR - dyDeg * sinR
-                val worldDeltaEl = dxDeg * sinR + dyDeg * cosR
+                val dx = (2.0 * ((ox + 0.5) / mw.toDouble() - 0.5)) * tanHalfH
 
-                var worldEl = pose.pitchDeg.toDouble() + worldDeltaEl
-                if (worldEl < 0.0) continue
+                // Exact 3D camera ray: v_world(E, N, U) = R * (dx, dy, -1)
+                val wx = rMat[0] * dx + rMat[1] * dy - rMat[2]
+                val wy = rMat[3] * dx + rMat[4] * dy - rMat[5]
+                val wz = rMat[6] * dx + rMat[7] * dy - rMat[8]
+                if (wz < 0.0) continue
 
-                var azShift = 0.0
-                var effectiveDeltaAz = worldDeltaAz
-                if (worldEl > 90.0) {
-                    // Pixel looks past zenith over our head onto the opposite azimuth
-                    worldEl = (180.0 - worldEl).coerceIn(0.0, 89.9)
-                    azShift = 180.0
-                    effectiveDeltaAz = -worldDeltaAz
-                }
-
-                val pitchScale = max(0.30, cos(Math.toRadians(worldEl.coerceIn(0.0, 80.0))))
-                val worldAz = ((pose.azimuthDeg + azimuthOffsetDeg + azShift + effectiveDeltaAz / pitchScale) % 360.0 + 360.0) % 360.0
+                val horiz = sqrt(wx * wx + wy * wy)
+                val worldEl = Math.toDegrees(atan2(wz, horiz)).coerceIn(0.0, 89.99)
+                val worldAz = ((Math.toDegrees(atan2(wx, wy)) + azimuthOffsetDeg) % 360.0 + 360.0) % 360.0
                 val azBin = HorizonProfile.azimuthToBin(worldAz)
                 val elBin = (worldEl / HorizonProfile.ELEV_STEP_DEG).toInt().coerceIn(0, HorizonProfile.ELEV_BINS - 1)
                 val cellIdx = azBin * HorizonProfile.ELEV_BINS + elBin
@@ -397,8 +390,9 @@ object SkyHorizonEngine {
                 if (elBin > maxSeenEl[azBin]) {
                     maxSeenEl[azBin] = elBin
                 }
-                // Top 3 rows of the camera frame tell us whether sky or wall/roof extends past the lens top
-                if (oy < 3) {
+                // Top 3 rows of camera frame tell us whether sky or wall/roof extends past the lens top
+                // (only meaningful when not already pointing straight up past zenith)
+                if (oy < 3 && pose.pitchDeg < 65f) {
                     if (code == 1) topSkyVotes[azBin]++ else topBlockedVotes[azBin]++
                 }
             }

@@ -1,11 +1,12 @@
 package com.ishansd.suncheck.vision
 
 import androidx.camera.core.ImageProxy
-import com.ishansd.suncheck.solar.HorizonProfile
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tan
 
 /**
  * Immutable snapshot of the stitched 360° x 90° hemispherical sky panorama.
@@ -95,9 +96,9 @@ class SkyDomePanoramaBuilder {
         val rawH = image.height
         val rot = ((image.imageInfo.rotationDegrees % 360) + 360) % 360
 
-        val rollRad = Math.toRadians(pose.rollDeg.toDouble())
-        val cosR = cos(rollRad)
-        val sinR = sin(rollRad)
+        val rMat = pose.trueNorthRotationMatrix()
+        val tanHalfH = tan(Math.toRadians(fov.horizontalDeg * 0.5))
+        val tanHalfV = tan(Math.toRadians(fov.verticalDeg * 0.5))
 
         val gridW = 96
         val gridH = 96
@@ -107,29 +108,22 @@ class SkyDomePanoramaBuilder {
         for (gy in 0 until gridH) {
             val vFrac = (gy + 0.5f) / gridH.toFloat()
             val vNorm = 0.5 - vFrac.toDouble()
-            val dyDeg = vNorm * fov.verticalDeg
+            val dy = (2.0 * vNorm) * tanHalfV
 
             for (gx in xStart until xEnd) {
                 val uFrac = (gx + 0.5f) / gridW.toFloat()
                 val uNorm = uFrac.toDouble() - 0.5
-                val dxDeg = uNorm * fov.horizontalDeg
+                val dx = (2.0 * uNorm) * tanHalfH
 
-                val worldDeltaAz = dxDeg * cosR - dyDeg * sinR
-                val worldDeltaEl = dxDeg * sinR + dyDeg * cosR
+                // Exact 3D ray projection: v_world(E, N, U) = R * (dx, dy, -1)
+                val wx = rMat[0] * dx + rMat[1] * dy - rMat[2]
+                val wy = rMat[3] * dx + rMat[4] * dy - rMat[5]
+                val wz = rMat[6] * dx + rMat[7] * dy - rMat[8]
+                if (wz < 0.0) continue
 
-                var worldEl = pose.pitchDeg.toDouble() + worldDeltaEl
-                if (worldEl < 0.0) continue
-
-                var azShift = 0.0
-                var effectiveDeltaAz = worldDeltaAz
-                if (worldEl > 90.0) {
-                    worldEl = (180.0 - worldEl).coerceIn(0.0, 89.9)
-                    azShift = 180.0
-                    effectiveDeltaAz = -worldDeltaAz
-                }
-
-                val pitchScale = max(0.28, cos(Math.toRadians(worldEl.coerceIn(0.0, 82.0))))
-                val worldAz = ((pose.azimuthDeg + azimuthOffsetDeg + azShift + effectiveDeltaAz / pitchScale) % 360.0 + 360.0) % 360.0
+                val horiz = sqrt(wx * wx + wy * wy)
+                val worldEl = Math.toDegrees(atan2(wz, horiz)).coerceIn(0.0, 89.99)
+                val worldAz = ((Math.toDegrees(atan2(wx, wy)) + azimuthOffsetDeg) % 360.0 + 360.0) % 360.0
 
                 val sxFrac: Float
                 val syFrac: Float
@@ -171,13 +165,14 @@ class SkyDomePanoramaBuilder {
                 val px = worldAz.toInt().coerceIn(0, SkyDomePanorama.WIDTH - 1)
                 val py = (SkyDomePanorama.HEIGHT - 1 - worldEl.toInt()).coerceIn(0, SkyDomePanorama.HEIGHT - 1)
 
-                // Splat to target pixel + horizontal neighbor at higher elevations to avoid sparse gaps
-                val xRadius = if (worldEl > 55.0) 2 else 1
-                for (dy in 0..1) {
-                    val ty = (py + dy).coerceIn(0, SkyDomePanorama.HEIGHT - 1)
+                // Scale horizontal splat smoothly near zenith so the top of the polar dome has zero holes
+                val xRadius = (1.0 / max(0.10, cos(Math.toRadians(worldEl)))).toInt().coerceIn(1, 10)
+                val xHalf = xRadius / 2
+                for (dyOff in 0..1) {
+                    val ty = (py + dyOff).coerceIn(0, SkyDomePanorama.HEIGHT - 1)
                     val rowBase = ty * SkyDomePanorama.WIDTH
-                    for (dx in 0 until xRadius) {
-                        val tx = (px + dx) % SkyDomePanorama.WIDTH
+                    for (dxOff in -xHalf..(xRadius - 1 - xHalf)) {
+                        val tx = ((px + dxOff) % SkyDomePanorama.WIDTH + SkyDomePanorama.WIDTH) % SkyDomePanorama.WIDTH
                         val idx = rowBase + tx
                         val prevScore = bestCenterScore[idx]
                         if (prevScore == Float.MAX_VALUE || centerDist < prevScore * 0.85f) {
@@ -204,18 +199,24 @@ class SkyDomePanoramaBuilder {
         fov: CameraFov,
         azimuthOffsetDeg: Float = 0f
     ) {
+        val rMat = pose.trueNorthRotationMatrix()
+        val tanHalfH = tan(Math.toRadians(fov.horizontalDeg * 0.5))
+        val tanHalfV = tan(Math.toRadians(fov.verticalDeg * 0.5))
         val gridW = 48
         val gridH = 48
         for (gy in 0 until gridH) {
-            val vNorm = 0.5 - (gy + 0.5) / gridH.toDouble()
-            val worldEl = pose.pitchDeg.toDouble() + vNorm * fov.verticalDeg
-            if (worldEl < 0.0 || worldEl >= 90.0) continue
-            val pitchScale = max(0.28, cos(Math.toRadians(worldEl.coerceIn(0.0, 82.0))))
-            val py = (SkyDomePanorama.HEIGHT - 1 - worldEl.toInt()).coerceIn(0, SkyDomePanorama.HEIGHT - 1)
+            val dy = (2.0 * (0.5 - (gy + 0.5) / gridH.toDouble())) * tanHalfV
             for (gx in 0 until gridW) {
-                val uNorm = (gx + 0.5) / gridW.toDouble() - 0.5
-                val worldAz = ((pose.azimuthDeg + azimuthOffsetDeg + (uNorm * fov.horizontalDeg) / pitchScale) % 360.0 + 360.0) % 360.0
+                val dx = (2.0 * ((gx + 0.5) / gridW.toDouble() - 0.5)) * tanHalfH
+                val wx = rMat[0] * dx + rMat[1] * dy - rMat[2]
+                val wy = rMat[3] * dx + rMat[4] * dy - rMat[5]
+                val wz = rMat[6] * dx + rMat[7] * dy - rMat[8]
+                if (wz < 0.0) continue
+                val horiz = sqrt(wx * wx + wy * wy)
+                val worldEl = Math.toDegrees(atan2(wz, horiz)).coerceIn(0.0, 89.99)
+                val worldAz = ((Math.toDegrees(atan2(wx, wy)) + azimuthOffsetDeg) % 360.0 + 360.0) % 360.0
                 val px = worldAz.toInt().coerceIn(0, SkyDomePanorama.WIDTH - 1)
+                val py = (SkyDomePanorama.HEIGHT - 1 - worldEl.toInt()).coerceIn(0, SkyDomePanorama.HEIGHT - 1)
                 val idx = py * SkyDomePanorama.WIDTH + px
                 pixels[idx] = argb
                 bestCenterScore[idx] = 0f
