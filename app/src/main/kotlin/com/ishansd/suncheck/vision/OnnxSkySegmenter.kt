@@ -658,7 +658,11 @@ class OnnxSkySegmenter private constructor(
         private const val STD_G = 0.224f
         private const val STD_B = 0.225f
 
-        fun createOrNull(context: Context): OnnxSkySegmenter? {
+        /**
+         * Loads the Apache-2.0 PP-MobileSeg-Base FP16 ONNX model and returns an explicit [Result]
+         * so initialization errors are surfaced cleanly rather than silently downgrading.
+         */
+        fun create(context: Context): Result<OnnxSkySegmenter> {
             return runCatching {
                 val modelFile = ensureCachedModelFile(context)
                 val env = OrtEnvironment.getEnvironment()
@@ -671,8 +675,8 @@ class OnnxSkySegmenter private constructor(
                 Log.i(TAG, "Loaded Apache-2.0 PP-MobileSeg-Base FP16 ONNX ($inputName -> class_ids [1,64,64])")
                 OnnxSkySegmenter(env, session, inputName)
             }.onFailure { err ->
-                Log.e(TAG, "Failed to initialize ONNX sky segmenter; falling back to YUV", err)
-            }.getOrNull()
+                Log.e(TAG, "Failed to initialize ONNX sky segmenter", err)
+            }
         }
 
         private fun ensureCachedModelFile(context: Context): File {

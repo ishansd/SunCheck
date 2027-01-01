@@ -3,6 +3,7 @@ package com.ishansd.suncheck.ui
 import android.graphics.Bitmap
 import android.util.Log
 import android.util.Size
+import androidx.activity.compose.BackHandler
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.CameraState
@@ -37,20 +38,22 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -67,6 +70,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -83,6 +87,7 @@ import com.ishansd.suncheck.ui.theme.SunAmber
 import com.ishansd.suncheck.ui.theme.SunGold
 import com.ishansd.suncheck.vision.CameraFov
 import com.ishansd.suncheck.vision.CameraPose
+import com.ishansd.suncheck.vision.OrientationSensorQuality
 import com.ishansd.suncheck.vision.SkyOverlayFrame
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -96,21 +101,26 @@ import kotlin.math.tan
 fun ScannerScreen(
     state: SunCheckUiState,
     onAnalyzeFrame: (ImageProxy) -> Unit,
-    onManualSkyCalibrate: () -> Unit,
+    onRetryAiModel: () -> Unit,
     onCalibrateOnSun: () -> Unit,
-    onSensitivityChange: (Float) -> Unit,
     onReset: () -> Unit,
     onFinish: () -> Unit,
     onBack: () -> Unit
 ) {
+    BackHandler(onBack = onBack)
+
+    val loc = state.location ?: return
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var boundPreviewView by remember { mutableStateOf<PreviewView?>(null) }
     var isCameraOpen by remember { mutableStateOf(false) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
+    var cameraBindAttempt by remember { mutableIntStateOf(0) }
 
-    // Wait for Camera2 capture session to actually OPEN before issuing AE controls (avoids silent drops)
+    // Wait for Camera2 capture session to actually OPEN before issuing AE controls,
+    // and surface real CameraX hardware/disconnect errors instead of staying black.
     DisposableEffect(boundCamera, lifecycleOwner) {
         val cam = boundCamera
         if (cam == null) {
@@ -119,12 +129,73 @@ fun ScannerScreen(
         } else {
             val observer = Observer<CameraState> { cs ->
                 isCameraOpen = (cs.type == CameraState.Type.OPEN)
+                val err = cs.error
+                if (err != null) {
+                    Log.e("SunCheckCamera", "CameraState error code=${err.code}", err.cause)
+                    cameraError = "Camera hardware error (code ${err.code}). Close other camera apps and retry."
+                } else if (cs.type == CameraState.Type.OPEN) {
+                    cameraError = null
+                }
             }
             cam.cameraInfo.cameraState.observe(lifecycleOwner, observer)
             onDispose {
                 cam.cameraInfo.cameraState.removeObserver(observer)
             }
         }
+    }
+
+    // Bind CameraX whenever the PreviewView is created or the user taps Retry Camera
+    LaunchedEffect(boundPreviewView, cameraBindAttempt) {
+        val previewView = boundPreviewView ?: return@LaunchedEffect
+        cameraError = null
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+        cameraProviderFuture.addListener({
+            runCatching {
+                val cameraProvider = cameraProviderFuture.get()
+                val previewSelector = ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                    .build()
+                val preview = CameraPreview.Builder()
+                    .setResolutionSelector(previewSelector)
+                    .build()
+                    .also {
+                        it.surfaceProvider = previewView.surfaceProvider
+                    }
+                val resolutionSelector = ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        ResolutionStrategy(
+                            Size(640, 480),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                        )
+                    )
+                    .build()
+                val analysis = ImageAnalysis.Builder()
+                    .setResolutionSelector(resolutionSelector)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                    .also { imageAnalysis ->
+                        imageAnalysis.setAnalyzer(analyzerExecutor) { imageProxy ->
+                            try {
+                                onAnalyzeFrame(imageProxy)
+                            } finally {
+                                imageProxy.close()
+                            }
+                        }
+                    }
+                cameraProvider.unbindAll()
+                boundCamera = cameraProvider.bindToLifecycle(
+                    lifecycleOwner,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
+                    analysis
+                )
+            }.onFailure { err ->
+                Log.e("SunCheckCamera", "CameraX bind failed", err)
+                boundCamera = null
+                val reason = err.localizedMessage?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                cameraError = "Unable to start back camera: $reason"
+            }
+        }, ContextCompat.getMainExecutor(context))
     }
 
     // Automatic highlight Spot-AE (FLAG_AE only, never pumps AF) + adaptive EV compensation.
@@ -233,13 +304,13 @@ fun ScannerScreen(
         }
     }
 
-    val summerArc = remember(state.effectiveLocation.latitudeDeg) {
-        val doy = SolarAstronomy.summerSolsticeDoy(state.effectiveLocation.latitudeDeg)
-        SolarAstronomy.daySunArc(state.effectiveLocation.latitudeDeg, doy, stepMinutes = 30)
+    val summerArc = remember(loc.latitudeDeg) {
+        val doy = SolarAstronomy.summerSolsticeDoy(loc.latitudeDeg)
+        SolarAstronomy.daySunArc(loc.latitudeDeg, doy, stepMinutes = 30)
     }
-    val winterArc = remember(state.effectiveLocation.latitudeDeg) {
-        val doy = SolarAstronomy.winterSolsticeDoy(state.effectiveLocation.latitudeDeg)
-        SolarAstronomy.daySunArc(state.effectiveLocation.latitudeDeg, doy, stepMinutes = 30)
+    val winterArc = remember(loc.latitudeDeg) {
+        val doy = SolarAstronomy.winterSolsticeDoy(loc.latitudeDeg)
+        SolarAstronomy.daySunArc(loc.latitudeDeg, doy, stepMinutes = 30)
     }
 
     DisposableEffect(Unit) {
@@ -253,59 +324,15 @@ fun ScannerScreen(
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
-                val previewView = PreviewView(ctx).apply {
+                PreviewView(ctx).apply {
                     scaleType = PreviewView.ScaleType.FILL_CENTER
+                }.also { pv ->
+                    boundPreviewView = pv
                 }
-                boundPreviewView = previewView
-                val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
-                cameraProviderFuture.addListener({
-                    runCatching {
-                        val cameraProvider = cameraProviderFuture.get()
-                        val previewSelector = ResolutionSelector.Builder()
-                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-                            .build()
-                        val preview = CameraPreview.Builder()
-                            .setResolutionSelector(previewSelector)
-                            .build()
-                            .also {
-                                it.surfaceProvider = previewView.surfaceProvider
-                            }
-                        val resolutionSelector = ResolutionSelector.Builder()
-                            .setResolutionStrategy(
-                                ResolutionStrategy(
-                                    Size(640, 480),
-                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                                )
-                            )
-                            .build()
-                        val analysis = ImageAnalysis.Builder()
-                            .setResolutionSelector(resolutionSelector)
-                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                            .build()
-                            .also { imageAnalysis ->
-                                imageAnalysis.setAnalyzer(analyzerExecutor) { imageProxy ->
-                                    try {
-                                        onAnalyzeFrame(imageProxy)
-                                    } finally {
-                                        imageProxy.close()
-                                    }
-                                }
-                            }
-                        cameraProvider.unbindAll()
-                        boundCamera = cameraProvider.bindToLifecycle(
-                            lifecycleOwner,
-                            CameraSelector.DEFAULT_BACK_CAMERA,
-                            preview,
-                            analysis
-                        )
-                    }
-                }, ContextCompat.getMainExecutor(ctx))
-                previewView
             }
         )
 
-        // 2. Live AR Sky-vs-Obstruction Overlay (2D AI Mask or 1D Fallback) + Projected Sun Arcs
-        val readyToScan = state.isAiModelReady || state.skySignature != null
+        // 2. Live AR Sky-vs-Obstruction Overlay + Projected Sun Arcs (only when compass/True North is valid)
         SkyArOverlayCanvas(
             overlay = state.overlayFrame,
             pose = state.pose,
@@ -313,7 +340,8 @@ fun ScannerScreen(
             fov = state.fov,
             summerArc = summerArc,
             winterArc = winterArc,
-            skyCalibrated = readyToScan,
+            skyCalibrated = state.isAiModelReady,
+            showSunArcs = state.pose.hasSensor && !state.requiresSunLockForNorth,
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(boundCamera, boundPreviewView, isCameraOpen) {
@@ -362,24 +390,35 @@ fun ScannerScreen(
                     )
                 }
 
-                // Live Compass Heading + Pitch Pill
+                // Live Compass Heading + Pitch Pill (never fakes True North when magnetometer is absent)
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = Color.Black.copy(alpha = 0.62f)
                 ) {
-                    val az = state.effectiveAzimuthDeg.roundToInt()
-                    val dir = cardinalDirection(az)
                     val pitch = state.pose.pitchDeg.roundToInt()
+                    val headingText = when {
+                        state.pose.sensorQuality == OrientationSensorQuality.UNAVAILABLE ->
+                            "No Orientation Sensor"
+                        !state.pose.hasSensor ->
+                            "Starting Sensors…"
+                        state.requiresSunLockForNorth ->
+                            "No Compass • Tilt ${pitch}°"
+                        else -> {
+                            val az = state.effectiveAzimuthDeg.roundToInt()
+                            val dir = cardinalDirection(az)
+                            "$dir $az°  •  Tilt ${pitch}°"
+                        }
+                    }
                     Text(
-                        text = "$dir $az°  •  Tilt ${pitch}°",
-                        color = Color.White,
+                        text = headingText,
+                        color = if (state.requiresSunLockForNorth) SunGold else Color.White,
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
                     )
                 }
 
-                // 1-Tap Optical Sun Lock Chip (fixes RCC steel rebar compass drift)
+                // 1-Tap Optical Sun Lock Chip (fixes RCC steel rebar compass drift & calibrates gyro-only phones)
                 Surface(
                     onClick = onCalibrateOnSun,
                     shape = RoundedCornerShape(20.dp),
@@ -406,7 +445,7 @@ fun ScannerScreen(
                 }
             }
 
-            // Step Instruction Card + 360° Ring
+            // Step Instruction Card + 360° Ring (explicit states: Loading AI, Gyro-only Sun Lock, Ready)
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = Color.Black.copy(alpha = 0.72f),
@@ -417,100 +456,124 @@ fun ScannerScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    if (!state.isAiModelReady && state.skySignature == null) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Step 1: Tilt phone UP at open sky",
+                    when {
+                        state.aiModelState is AiModelState.Loading -> {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(28.dp),
                                 color = SunGold,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
+                                strokeWidth = 3.dp
                             )
-                            Text(
-                                text = "Hold tilted up for 1 second so SunCheck learns today's sky color.",
-                                color = Color.White.copy(alpha = 0.88f),
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                        Button(
-                            onClick = onManualSkyCalibrate,
-                            colors = ButtonDefaults.buttonColors(containerColor = SunAmber),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text("Use Sky", color = Color.Black, fontWeight = FontWeight.Bold)
-                        }
-                    } else {
-                        LiveSkyDomeRadar(
-                            horizon = state.horizon,
-                            currentAzimuthDeg = state.effectiveAzimuthDeg,
-                            currentPitchDeg = state.pose.pitchDeg,
-                            modifier = Modifier.size(66.dp)
-                        )
-                        val horizonPct = (state.solarArcCoverage * 100f).roundToInt()
-                        val upperPct = (state.upperDomeCoverage * 100f).roundToInt()
-                        val phase2 = horizonPct >= 75 && upperPct < 55
-                        val allDone = horizonPct >= 75 && upperPct >= 55
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = when {
-                                        allDone -> "Full Sky Dome Ready ✓"
-                                        phase2 -> "Step 2: Tilt UP ↑ ($upperPct%)"
-                                        else -> "Step 1: Horizon ($horizonPct%)"
-                                    },
-                                    color = when {
-                                        allDone -> Color(0xFF4ADE80)
-                                        phase2 -> SunGold
-                                        else -> Color.White
-                                    },
+                                    text = "Loading Vision AI…",
+                                    color = SunGold,
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold
                                 )
-                                if (phase2 && state.pose.pitchDeg < 35f) {
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = SunAmber.copy(alpha = 0.85f)
-                                    ) {
-                                        Text(
-                                            text = "↑ Tilt Up",
-                                            color = Color.Black,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                } else if (state.isAiModelReady) {
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = LeafGreen.copy(alpha = 0.35f)
-                                    ) {
-                                        Text(
-                                            text = "Vision AI",
-                                            color = Color(0xFF86EFAC),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
-                                if ((state.overlayFrame?.glareRatio ?: 0f) >= 0.08f) {
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = SunAmber.copy(alpha = 0.35f)
-                                    ) {
-                                        Text(
-                                            text = "Anti-Glare",
-                                            color = SunGold,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
+                                Text(
+                                    text = "Initializing on-device sky & tree segmentation model.",
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
                             }
-                                val sweepDir = if (state.effectiveLocation.latitudeDeg >= 0.0) {
+                        }
+
+                        state.requiresSunLockForNorth -> {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "No Compass — Sun Lock Required",
+                                    color = SunGold,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "No magnetometer detected. Aim the center crosshair at the Sun and tap Lock Sun to set True North.",
+                                    color = Color.White.copy(alpha = 0.88f),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            Button(
+                                onClick = onCalibrateOnSun,
+                                colors = ButtonDefaults.buttonColors(containerColor = SunAmber),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("Lock Sun", color = Color.Black, fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        else -> {
+                            LiveSkyDomeRadar(
+                                horizon = state.horizon,
+                                currentAzimuthDeg = state.effectiveAzimuthDeg,
+                                currentPitchDeg = state.pose.pitchDeg,
+                                modifier = Modifier.size(66.dp)
+                            )
+                            val horizonPct = (state.solarArcCoverage * 100f).roundToInt()
+                            val upperPct = (state.upperDomeCoverage * 100f).roundToInt()
+                            val phase2 = horizonPct >= 85 && upperPct < 55
+                            val allDone = horizonPct >= 85 && upperPct >= 55
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = when {
+                                            allDone -> "Full Sky Dome Ready ✓"
+                                            phase2 -> "Step 2: Tilt UP ↑ ($upperPct%)"
+                                            else -> "Step 1: Horizon ($horizonPct%)"
+                                        },
+                                        color = when {
+                                            allDone -> Color(0xFF4ADE80)
+                                            phase2 -> SunGold
+                                            else -> Color.White
+                                        },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    if (phase2 && state.pose.pitchDeg < 35f) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = SunAmber.copy(alpha = 0.85f)
+                                        ) {
+                                            Text(
+                                                text = "↑ Tilt Up",
+                                                color = Color.Black,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    } else if (state.isAiModelReady) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = LeafGreen.copy(alpha = 0.35f)
+                                        ) {
+                                            Text(
+                                                text = "Vision AI",
+                                                color = Color(0xFF86EFAC),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                    if ((state.overlayFrame?.glareRatio ?: 0f) >= 0.08f) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = SunAmber.copy(alpha = 0.35f)
+                                        ) {
+                                            Text(
+                                                text = "Anti-Glare",
+                                                color = SunGold,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                val sweepDir = if (loc.latitudeDeg >= 0.0) {
                                     "East → South → West"
                                 } else {
                                     "East → North → West"
@@ -521,16 +584,15 @@ fun ScannerScreen(
                                             "Horizon & overhead sky captured! Tap See My Solar Score."
                                         phase2 ->
                                             "Tilt ~50° up & pan to check balcony roof or high trees (or finish now if open sky)."
-                                        state.isAiModelReady && (state.overlayFrame?.clearSkyRatio ?: 1f) < 0.05f ->
+                                        (state.overlayFrame?.clearSkyRatio ?: 1f) < 0.05f ->
                                             "Wall/roof blocks view — tilt up if sky is above, or keep turning."
-                                        state.isAiModelReady ->
-                                            "Sweep $sweepDir. Green = Sky • Amber = Trees • Red = Walls/Roofs."
                                         else ->
-                                            "Sweep $sweepDir. Green = Clear Sky • Red = Trees & Walls."
+                                            "Sweep $sweepDir. Green = Sky • Amber = Trees • Red = Walls/Roofs."
                                     },
                                     color = Color.White.copy(alpha = 0.82f),
                                     style = MaterialTheme.typography.bodySmall
                                 )
+                            }
                         }
                     }
                 }
@@ -547,76 +609,157 @@ fun ScannerScreen(
             shape = RoundedCornerShape(22.dp),
             color = Color.Black.copy(alpha = 0.78f)
         ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (!state.isAiModelReady && state.skySignature != null) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = "Tree Detect",
-                            color = Color.White.copy(alpha = 0.85f),
-                            style = MaterialTheme.typography.labelMedium
-                        )
-                        Slider(
-                            value = state.skySensitivity,
-                            onValueChange = onSensitivityChange,
-                            valueRange = 0.5f..1.7f,
-                            modifier = Modifier.weight(1f),
-                            colors = SliderDefaults.colors(
-                                thumbColor = SunAmber,
-                                activeTrackColor = SunAmber
-                            )
-                        )
-                    }
+                IconButton(
+                    onClick = onReset,
+                    modifier = Modifier
+                        .size(50.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.White.copy(alpha = 0.14f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Reset Scan",
+                        tint = Color.White
+                    )
                 }
 
+                val horizonPct = (state.solarArcCoverage * 100f).roundToInt()
+                val canFinish = state.isAiModelReady &&
+                    state.pose.hasSensor &&
+                    !state.requiresSunLockForNorth &&
+                    state.solarArcCoverage >= 0.85f
+                Button(
+                    onClick = onFinish,
+                    enabled = canFinish,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(52.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = LeafGreen,
+                        contentColor = Color.White,
+                        disabledContainerColor = Color.White.copy(alpha = 0.22f),
+                        disabledContentColor = Color.White.copy(alpha = 0.82f)
+                    )
+                ) {
+                    Icon(Icons.Rounded.Check, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = when {
+                            canFinish -> "See My Solar Score"
+                            state.aiModelState is AiModelState.Loading -> "Loading Vision AI…"
+                            state.requiresSunLockForNorth -> "Tap Sun Lock First"
+                            else -> "Sweep Sun Path ($horizonPct% / 85%)"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
+        // 5. Explicit Blocking Error Overlays (never fail silently to black screen or broken scan)
+        val aiFailure = state.aiModelState as? AiModelState.Failed
+        when {
+            cameraError != null -> ScannerBlockingErrorOverlay(
+                title = "Camera Unavailable",
+                message = cameraError!!,
+                primaryLabel = "Retry Camera",
+                onPrimaryAction = { cameraBindAttempt++ },
+                onBack = onBack
+            )
+
+            state.pose.sensorQuality == OrientationSensorQuality.UNAVAILABLE -> ScannerBlockingErrorOverlay(
+                title = "Orientation Sensors Unavailable",
+                message = "SunCheck requires a gyroscope or rotation-vector compass to map the 3D sky dome. This device does not expose the required motion sensors.",
+                primaryLabel = null,
+                onPrimaryAction = null,
+                onBack = onBack
+            )
+
+            aiFailure != null -> ScannerBlockingErrorOverlay(
+                title = "Vision AI Failed to Load",
+                message = aiFailure.message,
+                primaryLabel = "Retry Vision AI",
+                onPrimaryAction = onRetryAiModel,
+                onBack = onBack
+            )
+        }
+    }
+}
+
+@Composable
+private fun ScannerBlockingErrorOverlay(
+    title: String,
+    message: String,
+    primaryLabel: String?,
+    onPrimaryAction: (() -> Unit)?,
+    onBack: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.88f))
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = Color(0xFF1E293B),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Warning,
+                    contentDescription = null,
+                    tint = Color(0xFFF87171),
+                    modifier = Modifier.size(44.dp)
+                )
+                Text(
+                    text = title,
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = message,
+                    color = Color.White.copy(alpha = 0.85f),
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(4.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    IconButton(
-                        onClick = onReset,
-                        modifier = Modifier
-                            .size(50.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color.White.copy(alpha = 0.14f))
+                    OutlinedButton(
+                        onClick = onBack,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Reset Scan",
-                            tint = Color.White
-                        )
+                        Text("Back", color = Color.White, fontWeight = FontWeight.SemiBold)
                     }
-
-                    val canFinish = (state.isAiModelReady || state.skySignature != null) &&
-                        (state.solarArcCoverage >= 0.65f || state.horizon.totalCoverageFraction >= 0.60f)
-                    Button(
-                        onClick = onFinish,
-                        enabled = canFinish,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(52.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = LeafGreen,
-                            contentColor = Color.White,
-                            disabledContainerColor = Color.White.copy(alpha = 0.22f),
-                            disabledContentColor = Color.White.copy(alpha = 0.78f)
-                        )
-                    ) {
-                        Icon(Icons.Rounded.Check, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (canFinish) "See My Solar Score" else "Sweep Sky to Unlock",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold
-                        )
+                    if (primaryLabel != null && onPrimaryAction != null) {
+                        Button(
+                            onClick = onPrimaryAction,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = SunAmber)
+                        ) {
+                            Text(primaryLabel, color = Color.Black, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -633,6 +776,7 @@ private fun SkyArOverlayCanvas(
     summerArc: List<SunAngle>,
     winterArc: List<SunAngle>,
     skyCalibrated: Boolean,
+    showSunArcs: Boolean,
     modifier: Modifier = Modifier
 ) {
     val maskBitmap = remember(overlay?.mask2d, overlay?.maskWidth, overlay?.maskHeight) {
@@ -708,7 +852,7 @@ private fun SkyArOverlayCanvas(
         }
 
         // 2. Project Summer & Winter sun paths via exact 3x3 rotation matrix into the exact 3:4 preview rect
-        if (pose.hasSensor) {
+        if (showSunArcs) {
             drawProjectedSunArc(
                 arc = summerArc,
                 pose = pose,

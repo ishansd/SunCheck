@@ -84,7 +84,7 @@ data class HorizonProfile(
     /**
      * Resolves whether cell ([azBin], [elBin]) is obstructed.
      * For any unseen cell (even in a partially scanned column whose upper bands weren't scanned),
-     * borrows from the nearest azimuth neighbor within ±45° that observed band [elBin].
+     * borrows from the nearest azimuth neighbor across the full 360° ring that observed band [elBin].
      * Checks both equidistant left/right neighbors conservatively (prefers blocked on tie).
      */
     fun resolvedCellAt(azBin: Int, elBin: Int): Byte {
@@ -93,7 +93,7 @@ data class HorizonProfile(
         val raw = domeCells[ab * ELEV_BINS + eb]
         if (raw != DOME_UNSEEN) return raw
 
-        for (d in 1..9) { // up to ±45°
+        for (d in 1..(BIN_COUNT / 2)) { // search nearest observed neighbor across the full 360° circle
             val left = (ab - d + BIN_COUNT) % BIN_COUNT
             val right = (ab + d) % BIN_COUNT
             val lc = domeCells[left * ELEV_BINS + eb]
@@ -451,6 +451,24 @@ data class HorizonProfile(
                     treeCount == 0 && bldgCount == 0 -> ObstructionKind.NONE.code
                     treeCount >= bldgCount -> ObstructionKind.TREE.code
                     else -> ObstructionKind.BUILDING.code
+                }
+            }
+
+            // Fill unscanned summary 1D bins by interpolating between nearest left/right scanned columns
+            // so elevationAt() and PVGIS export stay consistent with 2D resolvedCellAt() across gaps
+            // (scannedMask remains untouched so coverage metrics stay exact).
+            val hasAnyScanned = scannedMask.any { it }
+            if (hasAnyScanned) {
+                for (az in 0 until BIN_COUNT) {
+                    if (scannedMask[az]) continue
+                    var dL = 1
+                    while (dL < BIN_COUNT && !scannedMask[(az - dL + BIN_COUNT) % BIN_COUNT]) dL++
+                    var dR = 1
+                    while (dR < BIN_COUNT && !scannedMask[(az + dR) % BIN_COUNT]) dR++
+                    val leftBin = (az - dL + BIN_COUNT) % BIN_COUNT
+                    val rightBin = (az + dR) % BIN_COUNT
+                    elevs[az] = (elevs[leftBin] * dR + elevs[rightBin] * dL) / (dL + dR).toFloat()
+                    kinds[az] = if (dL <= dR) kinds[leftBin] else kinds[rightBin]
                 }
             }
 

@@ -1,8 +1,10 @@
 package com.ishansd.suncheck
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.ishansd.suncheck.location.LocationState
 import com.ishansd.suncheck.location.LocationTracker
 import com.ishansd.suncheck.ui.AppScreen
 import com.ishansd.suncheck.ui.HomeScreen
@@ -86,7 +89,13 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
         if (locOk) hasLocationPermission = true
 
         if (cameraOk && locOk) {
-            vm.startLiveScan()
+            if (!vm.startLiveScan()) {
+                Toast.makeText(
+                    context,
+                    "Waiting for live GPS fix — step near open sky so sun paths match your exact city.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         } else if (!cameraOk) {
             Toast.makeText(
                 context,
@@ -116,12 +125,14 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
         }
     }
 
-    // Stream GPS updates once permitted
+    // Stream explicit GPS state updates once permitted
     LaunchedEffect(hasLocationPermission) {
         if (hasLocationPermission) {
-            locationTracker.locationUpdates().collect { loc ->
-                vm.onLocationUpdated(loc)
+            locationTracker.locationUpdates().collect { locState ->
+                vm.onLocationStateUpdated(locState)
             }
+        } else {
+            vm.onLocationStateUpdated(LocationState.PermissionRequired)
         }
     }
 
@@ -129,15 +140,23 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
     LaunchedEffect(state.screen) {
         if (state.screen == AppScreen.SCANNER) {
             vm.onCameraFovDetected(orientationTracker.queryBackCameraPortraitFov())
-            orientationTracker.orientationUpdates { vm.uiState.value.effectiveLocation }.collect { pose ->
+            orientationTracker.orientationUpdates { vm.uiState.value.location }.collect { pose ->
                 vm.onPoseUpdated(pose)
             }
         }
     }
 
+    val openLocationSettings = {
+        runCatching {
+            context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+        }
+        Unit
+    }
+
     when (state.screen) {
         AppScreen.HOME -> HomeScreen(
             location = state.location,
+            locationState = state.locationState,
             hasLocationPermission = hasLocationPermission,
             onRequestLocationPermission = {
                 locationPermissionLauncher.launch(
@@ -147,14 +166,13 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
                     )
                 )
             },
+            onOpenLocationSettings = openLocationSettings,
             onStartScan = {
                 val cameraOk = ContextCompat.checkSelfPermission(
                     context,
                     Manifest.permission.CAMERA
                 ) == PackageManager.PERMISSION_GRANTED
-                if (cameraOk && hasLocationPermission) {
-                    vm.startLiveScan()
-                } else {
+                if (!cameraOk || !hasLocationPermission) {
                     scanPermissionLauncher.launch(
                         arrayOf(
                             Manifest.permission.CAMERA,
@@ -162,6 +180,14 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
                             Manifest.permission.ACCESS_COARSE_LOCATION
                         )
                     )
+                } else if (state.locationState is LocationState.ProvidersDisabled) {
+                    openLocationSettings()
+                } else if (!vm.startLiveScan()) {
+                    Toast.makeText(
+                        context,
+                        "Still acquiring GPS fix — step near open sky for accurate sun paths.",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             },
             onTryDemo = vm::launchDemoTerrace
@@ -170,7 +196,7 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
         AppScreen.SCANNER -> ScannerScreen(
             state = state,
             onAnalyzeFrame = vm::analyzeCameraFrame,
-            onManualSkyCalibrate = vm::requestManualSkyCalibration,
+            onRetryAiModel = { vm.initAiSegmenter(context.applicationContext, forceRetry = true) },
             onCalibrateOnSun = {
                 val locked = vm.calibrateCompassOnSun()
                 val msg = if (locked) {
@@ -180,7 +206,6 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
                 }
                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             },
-            onSensitivityChange = vm::updateSkySensitivity,
             onReset = vm::resetScanHorizon,
             onFinish = vm::finishScanAndShowResults,
             onBack = vm::goHome
@@ -198,9 +223,7 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
                     context,
                     Manifest.permission.CAMERA
                 ) == PackageManager.PERMISSION_GRANTED
-                if (cameraOk && hasLocationPermission) {
-                    vm.startLiveScan()
-                } else {
+                if (!cameraOk || !hasLocationPermission) {
                     scanPermissionLauncher.launch(
                         arrayOf(
                             Manifest.permission.CAMERA,
@@ -208,6 +231,12 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
                             Manifest.permission.ACCESS_COARSE_LOCATION
                         )
                     )
+                } else if (!vm.startLiveScan()) {
+                    Toast.makeText(
+                        context,
+                        "Waiting for live GPS fix — step near open sky before scanning.",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             },
             onBackHome = vm::goHome

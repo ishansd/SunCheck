@@ -8,6 +8,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.util.Log
 import com.ishansd.suncheck.solar.GeoLocation
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -30,11 +31,27 @@ import kotlin.math.sqrt
  *   to True-North East-North-Up world (E, N, U). When null (e.g. unit tests), synthesized cleanly
  *   from (azimuthDeg, pitchDeg, rollDeg).
  */
+enum class OrientationSensorQuality {
+    /** Waiting for first sensor reading during scanner startup. */
+    INITIALIZING,
+    /** Full 9-axis TYPE_ROTATION_VECTOR (gyro + accel + magnetometer True North). */
+    FULL_COMPASS,
+    /** 6-axis TYPE_GAME_ROTATION_VECTOR (no magnetometer — requires Sun Lock for True North!). */
+    GYRO_ONLY_NO_COMPASS,
+    /** Device lacks orientation sensors required for 3D sky scanning. */
+    UNAVAILABLE
+}
+
 data class CameraPose(
     val azimuthDeg: Float = 180f,
     val pitchDeg: Float = 0f,
     val rollDeg: Float = 0f,
     val hasSensor: Boolean = false,
+    val sensorQuality: OrientationSensorQuality = if (hasSensor) {
+        OrientationSensorQuality.FULL_COMPASS
+    } else {
+        OrientationSensorQuality.INITIALIZING
+    },
     val rotationMatrix: FloatArray? = null
 ) {
     /**
@@ -54,6 +71,7 @@ data class CameraPose(
             pitchDeg == other.pitchDeg &&
             rollDeg == other.rollDeg &&
             hasSensor == other.hasSensor &&
+            sensorQuality == other.sensorQuality &&
             (rotationMatrix?.contentEquals(other.rotationMatrix) ?: (other.rotationMatrix == null))
     }
 
@@ -62,6 +80,7 @@ data class CameraPose(
         result = 31 * result + pitchDeg.hashCode()
         result = 31 * result + rollDeg.hashCode()
         result = 31 * result + hasSensor.hashCode()
+        result = 31 * result + sensorQuality.hashCode()
         result = 31 * result + (rotationMatrix?.contentHashCode() ?: 0)
         return result
     }
@@ -178,19 +197,36 @@ class OrientationTracker(private val context: Context) {
                     }
                 }
             }
+            Log.w(TAG, "No back camera physical FOV metadata found; using approximate 52°x66° FOV")
             CameraFov()
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to query back camera FOV; using approximate 52°x66° FOV", err)
         }.getOrDefault(CameraFov())
     }
 
-    fun orientationUpdates(locationProvider: () -> GeoLocation): Flow<CameraPose> = callbackFlow {
+    fun orientationUpdates(locationProvider: () -> GeoLocation?): Flow<CameraPose> = callbackFlow {
         val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-        val sensor = sm?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-            ?: sm?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        val compassSensor = sm?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+        val gyroOnlySensor = if (compassSensor == null) {
+            sm?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        } else {
+            null
+        }
+        val sensor = compassSensor ?: gyroOnlySensor
+        val quality = when {
+            compassSensor != null -> OrientationSensorQuality.FULL_COMPASS
+            gyroOnlySensor != null -> OrientationSensorQuality.GYRO_ONLY_NO_COMPASS
+            else -> OrientationSensorQuality.UNAVAILABLE
+        }
 
         if (sm == null || sensor == null) {
-            trySend(CameraPose(hasSensor = false))
+            Log.e(TAG, "Device has neither TYPE_ROTATION_VECTOR nor TYPE_GAME_ROTATION_VECTOR")
+            trySend(CameraPose(hasSensor = false, sensorQuality = OrientationSensorQuality.UNAVAILABLE))
             awaitClose {}
             return@callbackFlow
+        }
+        if (quality == OrientationSensorQuality.GYRO_ONLY_NO_COMPASS) {
+            Log.w(TAG, "Magnetometer unavailable (TYPE_GAME_ROTATION_VECTOR); True North requires Sun Lock")
         }
 
         val rotMatrix = FloatArray(9)
@@ -209,19 +245,23 @@ class OrientationTracker(private val context: Context) {
                 SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
 
                 val loc = locationProvider()
-                val latKey = (loc.latitudeDeg * 10.0).toInt()
-                val lonKey = (loc.longitudeDeg * 10.0).toInt()
-                if (latKey != cachedLatKey || lonKey != cachedLonKey) {
-                    cachedLatKey = latKey
-                    cachedLonKey = lonKey
-                    cachedDeclination = runCatching {
-                        GeomagneticField(
-                            loc.latitudeDeg.toFloat(),
-                            loc.longitudeDeg.toFloat(),
-                            0f,
-                            System.currentTimeMillis()
-                        ).declination.toDouble()
-                    }.getOrDefault(0.0)
+                if (loc != null && quality == OrientationSensorQuality.FULL_COMPASS) {
+                    val latKey = (loc.latitudeDeg * 10.0).toInt()
+                    val lonKey = (loc.longitudeDeg * 10.0).toInt()
+                    if (latKey != cachedLatKey || lonKey != cachedLonKey) {
+                        cachedLatKey = latKey
+                        cachedLonKey = lonKey
+                        cachedDeclination = runCatching {
+                            GeomagneticField(
+                                loc.latitudeDeg.toFloat(),
+                                loc.longitudeDeg.toFloat(),
+                                0f,
+                                System.currentTimeMillis()
+                            ).declination.toDouble()
+                        }.onFailure { err ->
+                            Log.w(TAG, "GeomagneticField failed for (${loc.latitudeDeg}, ${loc.longitudeDeg})", err)
+                        }.getOrDefault(0.0)
+                    }
                 }
 
                 val trueR = CameraPose.applyDeclinationToEnuMatrix(rotMatrix, cachedDeclination)
@@ -269,6 +309,7 @@ class OrientationTracker(private val context: Context) {
                         pitchDeg = pitchDeg.toFloat(),
                         rollDeg = rollDeg.toFloat(),
                         hasSensor = true,
+                        sensorQuality = quality,
                         rotationMatrix = smoothR.copyOf()
                     )
                 )
@@ -277,7 +318,11 @@ class OrientationTracker(private val context: Context) {
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
         }
 
-        sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_GAME)
+        val registered = sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_GAME)
+        if (!registered) {
+            Log.e(TAG, "SensorManager.registerListener failed for ${sensor.name}")
+            trySend(CameraPose(hasSensor = false, sensorQuality = OrientationSensorQuality.UNAVAILABLE))
+        }
         awaitClose {
             sm.unregisterListener(listener)
         }
@@ -307,5 +352,9 @@ class OrientationTracker(private val context: Context) {
         m[0] = xx; m[1] = yx; m[2] = zx
         m[3] = xy; m[4] = yy; m[5] = zy
         m[6] = xz; m[7] = yz; m[8] = zz
+    }
+
+    companion object {
+        private const val TAG = "OrientationTracker"
     }
 }

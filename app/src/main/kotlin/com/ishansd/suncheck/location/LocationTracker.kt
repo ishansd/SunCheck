@@ -7,22 +7,35 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
 import android.os.Looper
+import android.util.Log
 import com.ishansd.suncheck.solar.GeoLocation
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 
 /**
+ * Explicit GPS acquisition state — never silently fabricates a default city.
+ */
+sealed class LocationState {
+    data object PermissionRequired : LocationState()
+    data object Searching : LocationState()
+    data object ProvidersDisabled : LocationState()
+    data class Locked(val location: GeoLocation) : LocationState()
+    data class Error(val message: String) : LocationState()
+}
+
+/**
  * Lightweight, zero-GMS GPS tracker using Android's built-in LocationManager.
- * Emits the best cached fix immediately, then streams live FUSED / GPS / NETWORK updates
- * so SunCheck automatically uses the user's exact coordinates anywhere in the world.
+ * Emits explicit [LocationState] transitions: immediately surfaces [LocationState.ProvidersDisabled]
+ * if Location Services are turned off rather than hanging silently.
  */
 class LocationTracker(private val context: Context) {
 
     @SuppressLint("MissingPermission")
-    fun locationUpdates(): Flow<GeoLocation> = callbackFlow {
+    fun locationUpdates(): Flow<LocationState> = callbackFlow {
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         if (lm == null) {
+            trySend(LocationState.Error("Device LocationManager service is unavailable."))
             close()
             return@callbackFlow
         }
@@ -36,21 +49,6 @@ class LocationTracker(private val context: Context) {
             add(LocationManager.PASSIVE_PROVIDER)
         }
 
-        // Emit best last-known fix right away so the user gets an instant lock
-        val bestCached = cachedProviders.mapNotNull { provider ->
-            runCatching { lm.getLastKnownLocation(provider) }.getOrNull()
-        }.maxByOrNull { it.time }
-
-        bestCached?.let { loc ->
-            trySend(loc.toGeoLocation())
-        }
-
-        val listener = object : LocationListener {
-            override fun onLocationChanged(location: Location) {
-                trySend(location.toGeoLocation())
-            }
-        }
-
         val activeProviders = buildList {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 add(LocationManager.FUSED_PROVIDER)
@@ -59,6 +57,33 @@ class LocationTracker(private val context: Context) {
             add(LocationManager.NETWORK_PROVIDER)
         }
 
+        // Emit best last-known fix right away if available
+        val bestCached = cachedProviders.mapNotNull { provider ->
+            runCatching { lm.getLastKnownLocation(provider) }.getOrNull()
+        }.maxByOrNull { it.time }
+
+        if (bestCached != null) {
+            trySend(LocationState.Locked(bestCached.toGeoLocation()))
+        } else {
+            trySend(LocationState.Searching)
+        }
+
+        val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                trySend(LocationState.Locked(location.toGeoLocation()))
+            }
+
+            override fun onProviderDisabled(provider: String) {
+                val anyEnabled = activeProviders.any { p ->
+                    runCatching { lm.isProviderEnabled(p) }.getOrDefault(false)
+                }
+                if (!anyEnabled) {
+                    trySend(LocationState.ProvidersDisabled)
+                }
+            }
+        }
+
+        var registeredCount = 0
         for (provider in activeProviders) {
             runCatching {
                 if (lm.isProviderEnabled(provider)) {
@@ -69,8 +94,15 @@ class LocationTracker(private val context: Context) {
                         listener,
                         Looper.getMainLooper()
                     )
+                    registeredCount++
                 }
+            }.onFailure { err ->
+                Log.w(TAG, "Failed to subscribe to location provider '$provider'", err)
             }
+        }
+
+        if (registeredCount == 0 && bestCached == null) {
+            trySend(LocationState.ProvidersDisabled)
         }
 
         awaitClose {
@@ -87,5 +119,9 @@ class LocationTracker(private val context: Context) {
             label = "GPS ($latStr, $lonStr)",
             isLiveGps = true
         )
+    }
+
+    companion object {
+        private const val TAG = "LocationTracker"
     }
 }

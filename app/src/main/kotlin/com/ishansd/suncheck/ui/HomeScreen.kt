@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.GpsNotFixed
+import androidx.compose.material.icons.rounded.GpsOff
 import androidx.compose.material.icons.rounded.Park
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.Button
@@ -45,8 +46,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import com.ishansd.suncheck.location.LocationState
 import com.ishansd.suncheck.solar.GeoLocation
 import com.ishansd.suncheck.ui.theme.LeafGreen
+import com.ishansd.suncheck.ui.theme.ShadeRed
 import com.ishansd.suncheck.ui.theme.SkyBlue
 import com.ishansd.suncheck.ui.theme.SunAmber
 import com.ishansd.suncheck.ui.theme.SunAmberDark
@@ -55,11 +58,17 @@ import com.ishansd.suncheck.ui.theme.SunCheckTheme
 @Composable
 fun HomeScreen(
     location: GeoLocation?,
+    locationState: LocationState,
     hasLocationPermission: Boolean,
     onRequestLocationPermission: () -> Unit,
+    onOpenLocationSettings: () -> Unit,
     onStartScan: () -> Unit,
     onTryDemo: () -> Unit
 ) {
+    val isLocked = location != null && location.isLiveGps
+    val isProvidersOff = hasLocationPermission && locationState is LocationState.ProvidersDisabled
+    val locationError = (locationState as? LocationState.Error)?.message
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -133,15 +142,18 @@ fun HomeScreen(
             }
         }
 
-        // Live GPS Status Pill (Always uses device GPS — works in any city worldwide)
-        val isLocked = location != null && location.isLiveGps
+        // Explicit Live GPS Status Pill (Never silently fakes a default city!)
         Surface(
             onClick = {
-                if (!hasLocationPermission) onRequestLocationPermission()
+                when {
+                    !hasLocationPermission -> onRequestLocationPermission()
+                    isProvidersOff -> onOpenLocationSettings()
+                }
             },
             shape = RoundedCornerShape(14.dp),
             color = when {
                 isLocked -> Color(0xFFDCFCE7)
+                isProvidersOff || locationError != null -> Color(0xFFFEE2E2)
                 hasLocationPermission -> Color(0xFFE0F2FE)
                 else -> Color(0xFFFEF3C7)
             }
@@ -159,10 +171,15 @@ fun HomeScreen(
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(
-                        imageVector = if (isLocked) Icons.Rounded.GpsFixed else Icons.Rounded.GpsNotFixed,
+                        imageVector = when {
+                            isLocked -> Icons.Rounded.GpsFixed
+                            isProvidersOff || locationError != null -> Icons.Rounded.GpsOff
+                            else -> Icons.Rounded.GpsNotFixed
+                        },
                         contentDescription = null,
                         tint = when {
                             isLocked -> LeafGreen
+                            isProvidersOff || locationError != null -> ShadeRed
                             hasLocationPermission -> SkyBlue
                             else -> SunAmberDark
                         },
@@ -172,6 +189,8 @@ fun HomeScreen(
                         Text(
                             text = when {
                                 isLocked -> "Live GPS Locked"
+                                locationError != null -> "GPS Error"
+                                isProvidersOff -> "Location Services Turned Off"
                                 hasLocationPermission -> "Locking onto GPS…"
                                 else -> "GPS Permission Needed"
                             },
@@ -181,7 +200,9 @@ fun HomeScreen(
                         Text(
                             text = when {
                                 isLocked -> location!!.label
-                                hasLocationPermission -> "Finding your exact coordinates for sun angles"
+                                locationError != null -> locationError
+                                isProvidersOff -> "Tap to turn on Location in Android Settings"
+                                hasLocationPermission -> "Step near open sky to acquire GPS fix"
                                 else -> "Tap to enable GPS (works in any city)"
                             },
                             style = MaterialTheme.typography.bodyMedium,
@@ -194,6 +215,13 @@ fun HomeScreen(
                         text = "Enable",
                         style = MaterialTheme.typography.labelMedium,
                         color = SunAmberDark,
+                        fontWeight = FontWeight.Bold
+                    )
+                } else if (isProvidersOff) {
+                    Text(
+                        text = "Settings",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ShadeRed,
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -226,19 +254,26 @@ fun HomeScreen(
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        // Primary CTA
+        // Primary CTA — requires real GPS lock for live scan (no secret fallback city)
         Button(
             onClick = onStartScan,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(58.dp),
             shape = RoundedCornerShape(16.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = SunAmberDark)
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (isLocked || !hasLocationPermission) SunAmberDark else Color(0xFF94A3B8)
+            )
         ) {
             Icon(Icons.Rounded.CameraAlt, contentDescription = null)
             Spacer(modifier = Modifier.width(10.dp))
             Text(
-                text = "Start Terrace Scan",
+                text = when {
+                    isLocked -> "Start Terrace Scan"
+                    !hasLocationPermission -> "Enable GPS & Start Scan"
+                    isProvidersOff -> "Turn On Location to Scan"
+                    else -> "Waiting for GPS Fix…"
+                },
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
@@ -311,8 +346,12 @@ private fun HomeScreenPreview() {
     SunCheckTheme {
         HomeScreen(
             location = GeoLocation(12.9716, 77.5946, "GPS (12.972°N, 77.595°E)", isLiveGps = true),
+            locationState = LocationState.Locked(
+                GeoLocation(12.9716, 77.5946, "GPS (12.972°N, 77.595°E)", isLiveGps = true)
+            ),
             hasLocationPermission = true,
             onRequestLocationPermission = {},
+            onOpenLocationSettings = {},
             onStartScan = {},
             onTryDemo = {}
         )

@@ -235,4 +235,29 @@ class SolarEngineTest {
             profile.cellObstructionKind(ab, 7)
         )
     }
+
+    @Test
+    fun wideUnscannedWallGapBorrowsNearestWallInsteadOfFakingOpenSky() {
+        val dome = ByteArray(HorizonProfile.BIN_COUNT * HorizonProfile.ELEV_BINS) { HorizonProfile.DOME_UNSEEN }
+        val mask = BooleanArray(HorizonProfile.BIN_COUNT) { false }
+        // Scan 0°..115° and 245°..355° as solid wall; leave a wide 130° gap (120°..240°, > 90°) unscanned
+        for (az in 0 until HorizonProfile.BIN_COUNT) {
+            val azDeg = az * HorizonProfile.BIN_STEP_DEG
+            if (azDeg <= 115.0 || azDeg >= 245.0) {
+                mask[az] = true
+                for (eb in 0 until HorizonProfile.ELEV_BINS) {
+                    dome[az * HorizonProfile.ELEV_BINS + eb] = HorizonProfile.DOME_BUILDING
+                }
+            }
+        }
+        val profile = HorizonProfile.fromDomeCells(dome, mask)
+        assertTrue(
+            "Center of >90° unscanned gap surrounded by walls must NOT secretly fall back to open sky",
+            profile.isBlockedAt(180.0, 35.0)
+        )
+        assertTrue(
+            "Expected wall elevation >= 85° across gap, got ${profile.elevationAt(180.0)}",
+            profile.elevationAt(180.0) >= 85.0
+        )
+    }
 }

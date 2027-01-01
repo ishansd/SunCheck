@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.camera.core.ImageProxy
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.ishansd.suncheck.location.LocationState
 import com.ishansd.suncheck.solar.CurrencyMode
 import com.ishansd.suncheck.solar.GeoLocation
 import com.ishansd.suncheck.solar.HorizonProfile
@@ -12,12 +13,12 @@ import com.ishansd.suncheck.solar.SolarPotentialEngine
 import com.ishansd.suncheck.solar.SolarReport
 import com.ishansd.suncheck.vision.CameraFov
 import com.ishansd.suncheck.vision.CameraPose
-import com.ishansd.suncheck.vision.SkyHorizonEngine
-import com.ishansd.suncheck.vision.SkyOverlayFrame
-import com.ishansd.suncheck.vision.SkySignature
 import com.ishansd.suncheck.vision.OnnxSkySegmenter
+import com.ishansd.suncheck.vision.OrientationSensorQuality
 import com.ishansd.suncheck.vision.SkyDomePanorama
 import com.ishansd.suncheck.vision.SkyDomePanoramaBuilder
+import com.ishansd.suncheck.vision.SkyHorizonEngine
+import com.ishansd.suncheck.vision.SkyOverlayFrame
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,16 +36,24 @@ enum class AppScreen {
     PANORAMA
 }
 
+/**
+ * Explicit Vision AI lifecycle state — never silently downgrades to an inaccurate heuristic.
+ */
+sealed class AiModelState {
+    data object Loading : AiModelState()
+    data object Ready : AiModelState()
+    data class Failed(val message: String) : AiModelState()
+}
+
 data class SunCheckUiState(
     val screen: AppScreen = AppScreen.HOME,
     val location: GeoLocation? = null,
+    val locationState: LocationState = LocationState.PermissionRequired,
     val pose: CameraPose = CameraPose(),
     val fov: CameraFov = CameraFov(),
     val azimuthOffsetDeg: Float = 0f,
     val sunLocked: Boolean = false,
-    val isAiModelReady: Boolean = false,
-    val skySignature: SkySignature? = null,
-    val skySensitivity: Float = 1.0f,
+    val aiModelState: AiModelState = AiModelState.Loading,
     val overlayFrame: SkyOverlayFrame? = null,
     val horizon: HorizonProfile = HorizonProfile.empty(),
     val panorama: SkyDomePanorama? = null,
@@ -57,26 +66,42 @@ data class SunCheckUiState(
     val report: SolarReport? = null,
     val baselineScore: Int? = null
 ) {
+    val isAiModelReady: Boolean
+        get() = aiModelState is AiModelState.Ready
+
+    val hasLiveGps: Boolean
+        get() = location != null && location.isLiveGps
+
+    /** True when the device has only a gyro (no magnetometer) and the user has not yet tapped Sun Lock. */
+    val requiresSunLockForNorth: Boolean
+        get() = pose.sensorQuality == OrientationSensorQuality.GYRO_ONLY_NO_COMPASS && !sunLocked
+
     /**
-     * Live GPS coordinates when locked; falls back to demo coordinates only while previewing
-     * the sample terrace or briefly while waiting for the first GPS fix.
+     * Returns live GPS coordinates, OR sample coordinates STRICTLY in Demo Terrace mode.
+     * Live scans require real GPS and never silently substitute a hardcoded city.
      */
     val effectiveLocation: GeoLocation
-        get() = location ?: GeoLocation(
-            latitudeDeg = 12.9716,
-            longitudeDeg = 77.5946,
-            label = if (isDemoScan) "Sample Terrace (12.97°N, 77.59°E)" else "Acquiring GPS…",
-            isLiveGps = false
-        )
+        get() = location ?: if (isDemoScan) {
+            GeoLocation(
+                latitudeDeg = 12.9716,
+                longitudeDeg = 77.5946,
+                label = "Sample Terrace (12.97°N, 77.59°E)",
+                isLiveGps = false
+            )
+        } else {
+            error("Live scan/evaluation requires locked GPS coordinates")
+        }
 
     val effectiveAzimuthDeg: Float
         get() = ((pose.azimuthDeg + azimuthOffsetDeg) % 360f + 360f) % 360f
 
     val solarArcCoverage: Float
-        get() = horizon.solarArcCoverageFraction(effectiveLocation.latitudeDeg)
+        get() = location?.let { horizon.solarArcCoverageFraction(it.latitudeDeg) }
+            ?: if (isDemoScan) horizon.solarArcCoverageFraction(12.9716) else 0f
 
     val upperDomeCoverage: Float
-        get() = horizon.upperDomeCoverageFraction(effectiveLocation.latitudeDeg)
+        get() = location?.let { horizon.upperDomeCoverageFraction(it.latitudeDeg) }
+            ?: if (isDemoScan) horizon.upperDomeCoverageFraction(12.9716) else 0f
 }
 
 class SunCheckViewModel : ViewModel() {
@@ -84,22 +109,35 @@ class SunCheckViewModel : ViewModel() {
     private val _uiState = MutableStateFlow(SunCheckUiState())
     val uiState: StateFlow<SunCheckUiState> = _uiState.asStateFlow()
 
-    private val pendingManualSkyCapture = AtomicBoolean(false)
-    private val latestYuvRef = AtomicReference<Triple<FloatArray, FloatArray, FloatArray>?>(null)
     private val aiSegmenterRef = AtomicReference<OnnxSkySegmenter?>(null)
-    private val aiInitStarted = AtomicBoolean(false)
+    private val aiInitInFlight = AtomicBoolean(false)
     private val scanGeneration = AtomicLong(0L)
     private val panoramaBuilder = SkyDomePanoramaBuilder()
     private var lastFrameAnalyzeMs: Long = 0L
-    private var upwardSteadyFrames: Int = 0
 
-    fun initAiSegmenter(appContext: Context) {
-        if (!aiInitStarted.compareAndSet(false, true)) return
+    fun initAiSegmenter(appContext: Context, forceRetry: Boolean = false) {
+        if (!forceRetry && (aiSegmenterRef.get() != null || !aiInitInFlight.compareAndSet(false, true))) {
+            return
+        }
+        if (forceRetry && !aiInitInFlight.compareAndSet(false, true)) return
+
+        _uiState.update { it.copy(aiModelState = AiModelState.Loading) }
         viewModelScope.launch(Dispatchers.Default) {
-            val seg = OnnxSkySegmenter.createOrNull(appContext)
-            if (seg != null) {
-                aiSegmenterRef.set(seg)
-                _uiState.update { it.copy(isAiModelReady = true) }
+            try {
+                OnnxSkySegmenter.create(appContext)
+                    .onSuccess { seg ->
+                        aiSegmenterRef.getAndSet(seg)?.close()
+                        _uiState.update { it.copy(aiModelState = AiModelState.Ready) }
+                    }
+                    .onFailure { err ->
+                        val reason = err.localizedMessage?.takeIf { it.isNotBlank() }
+                            ?: err.javaClass.simpleName
+                        _uiState.update {
+                            it.copy(aiModelState = AiModelState.Failed("Failed to load Vision AI model: $reason"))
+                        }
+                    }
+            } finally {
+                aiInitInFlight.set(false)
             }
         }
     }
@@ -109,10 +147,18 @@ class SunCheckViewModel : ViewModel() {
         aiSegmenterRef.getAndSet(null)?.close()
     }
 
-    fun onLocationUpdated(location: GeoLocation) {
+    fun onLocationStateUpdated(newState: LocationState) {
         _uiState.update { state ->
-            val updated = state.copy(location = location)
-            if (updated.screen == AppScreen.RESULT || updated.screen == AppScreen.PANORAMA) {
+            val updated = when (newState) {
+                is LocationState.Locked -> state.copy(
+                    location = newState.location,
+                    locationState = newState
+                )
+                else -> state.copy(locationState = newState)
+            }
+            if ((updated.screen == AppScreen.RESULT || updated.screen == AppScreen.PANORAMA) &&
+                (updated.hasLiveGps || updated.isDemoScan)
+            ) {
                 recomputeReport(updated)
             } else {
                 updated
@@ -128,15 +174,17 @@ class SunCheckViewModel : ViewModel() {
         _uiState.update { it.copy(pose = pose) }
     }
 
-    fun startLiveScan() {
+    /**
+     * Starts a live terrace scan. Returns true if live GPS is locked and scan started,
+     * or false if GPS is not yet locked (caller surfaces explicit guidance rather than faking a city).
+     */
+    fun startLiveScan(): Boolean {
+        if (!_uiState.value.hasLiveGps) return false
         scanGeneration.incrementAndGet()
-        upwardSteadyFrames = 0
-        pendingManualSkyCapture.set(false)
         panoramaBuilder.reset()
         _uiState.update {
             it.copy(
                 screen = AppScreen.SCANNER,
-                skySignature = null,
                 overlayFrame = null,
                 horizon = HorizonProfile.empty(),
                 panorama = null,
@@ -145,15 +193,14 @@ class SunCheckViewModel : ViewModel() {
                 baselineScore = null
             )
         }
+        return true
     }
 
     fun resetScanHorizon() {
         scanGeneration.incrementAndGet()
-        upwardSteadyFrames = 0
         panoramaBuilder.reset()
         _uiState.update {
             it.copy(
-                skySignature = null,
                 overlayFrame = null,
                 horizon = HorizonProfile.empty(),
                 panorama = null
@@ -161,28 +208,14 @@ class SunCheckViewModel : ViewModel() {
         }
     }
 
-    fun requestManualSkyCalibration() {
-        val cached = latestYuvRef.get()
-        if (cached != null) {
-            val sig = SkyHorizonEngine.calibrateSkySignature(cached.first, cached.second, cached.third)
-            _uiState.update { it.copy(skySignature = sig) }
-        } else {
-            pendingManualSkyCapture.set(true)
-        }
-    }
-
-    fun updateSkySensitivity(value: Float) {
-        _uiState.update { it.copy(skySensitivity = value.coerceIn(0.45f, 1.75f)) }
-    }
-
     /**
      * Optical True-North calibration: when user aims crosshair at the real sun and taps,
-     * computes exact solar azimuth from GPS + UTC clock and removes RCC rebar magnetic offset.
-     * Returns true if locked, false if the sun is currently below the horizon.
+     * computes exact solar azimuth from live GPS + UTC clock and removes magnetic/gyro offset.
+     * Returns true if locked, false if GPS is missing or the sun is currently below the horizon.
      */
     fun calibrateCompassOnSun(nowMillis: Long = System.currentTimeMillis()): Boolean {
         val state = _uiState.value
-        val loc = state.effectiveLocation
+        val loc = state.location ?: return false
         val sun = SolarAstronomy.sunPositionAtUtc(
             loc.latitudeDeg,
             loc.longitudeDeg,
@@ -196,7 +229,6 @@ class SunCheckViewModel : ViewModel() {
             it.copy(
                 azimuthOffsetDeg = offset,
                 sunLocked = true,
-                // Clear pre-calibration bins so the sweep starts with exact True North
                 horizon = HorizonProfile.empty(),
                 panorama = null
             )
@@ -205,71 +237,39 @@ class SunCheckViewModel : ViewModel() {
     }
 
     /**
-     * Processes a CameraX ImageProxy on the background analyzer thread.
-     * Uses on-device Apache-2.0 PP-MobileSeg-Base ADE20K (ONNX Runtime) when available
-     * (zero calibration, 150-class Sky/Tree/Building mask); gracefully falls back to
-     * v1.0 zenith-calibrated YUV heuristic if model is unavailable.
+     * Processes a CameraX ImageProxy on the background analyzer thread via ONNX PP-MobileSeg-Base.
+     * Never silently falls back to a legacy heuristic or fake compass when sensors/AI are unavailable.
      */
     fun analyzeCameraFrame(imageProxy: ImageProxy) {
         val gen = scanGeneration.get()
         val state = _uiState.value
         if (state.screen != AppScreen.SCANNER) return
+        val loc = state.location ?: return
+        val aiSeg = aiSegmenterRef.get() ?: return
 
         val now = System.currentTimeMillis()
-        val aiSeg = aiSegmenterRef.get()
-        val throttleMs = if (aiSeg != null) 110L else 75L
-        if (now - lastFrameAnalyzeMs < throttleMs) return
+        if (now - lastFrameAnalyzeMs < 110L) return
         lastFrameAnalyzeMs = now
 
-        val overlay: SkyOverlayFrame = if (aiSeg != null) {
-            val loc = state.effectiveLocation
-            val currentSun = SolarAstronomy.sunPositionAtUtc(
-                loc.latitudeDeg,
-                loc.longitudeDeg,
-                now
-            )
-            aiSeg.segment(
-                image = imageProxy,
-                pose = state.pose,
-                fov = state.fov,
-                azimuthOffsetDeg = state.azimuthOffsetDeg,
-                currentSun = currentSun
-            )
-        } else {
-            val yuv = SkyHorizonEngine.downsampleImageProxyToUprightYuv(imageProxy)
-            latestYuvRef.set(yuv)
-
-            var sky = state.skySignature
-            if (sky == null) {
-                if (pendingManualSkyCapture.getAndSet(false)) {
-                    sky = SkyHorizonEngine.calibrateSkySignature(yuv.first, yuv.second, yuv.third)
-                } else if (state.pose.hasSensor && state.pose.pitchDeg >= 42f) {
-                    upwardSteadyFrames++
-                    if (upwardSteadyFrames >= 5) {
-                        sky = SkyHorizonEngine.calibrateSkySignature(yuv.first, yuv.second, yuv.third)
-                    }
-                } else {
-                    upwardSteadyFrames = 0
-                }
-                if (sky != null && scanGeneration.get() == gen) {
-                    _uiState.update { it.copy(skySignature = sky) }
-                }
-                return
-            }
-
-            SkyHorizonEngine.extractHorizonLine(
-                yGrid = yuv.first,
-                uGrid = yuv.second,
-                vGrid = yuv.third,
-                sky = sky,
-                sensitivity = state.skySensitivity
-            )
-        }
+        val currentSun = SolarAstronomy.sunPositionAtUtc(
+            loc.latitudeDeg,
+            loc.longitudeDeg,
+            now
+        )
+        val overlay = aiSeg.segment(
+            image = imageProxy,
+            pose = state.pose,
+            fov = state.fov,
+            azimuthOffsetDeg = state.azimuthOffsetDeg,
+            currentSun = currentSun
+        )
 
         // Discard frame if Reset, Sun Lock, or screen exit occurred while ONNX inference was in flight
         if (scanGeneration.get() != gen) return
 
-        if (state.pose.hasSensor) {
+        // Only fuse into the 3D sky dome & panorama if we have a valid True-North reference
+        val canFuse = state.pose.hasSensor && !state.requiresSunLockForNorth
+        if (canFuse) {
             panoramaBuilder.fuseFrame(
                 image = imageProxy,
                 pose = state.pose,
@@ -280,7 +280,7 @@ class SunCheckViewModel : ViewModel() {
 
         _uiState.update { cur ->
             if (scanGeneration.get() != gen || cur.screen != AppScreen.SCANNER) return@update cur
-            val updatedHorizon = if (state.pose.hasSensor) {
+            val updatedHorizon = if (canFuse) {
                 SkyHorizonEngine.fuseHorizonIntoProfile(
                     current = cur.horizon,
                     overlay = overlay,
@@ -299,11 +299,12 @@ class SunCheckViewModel : ViewModel() {
     }
 
     fun finishScanAndShowResults() {
+        val currentLoc = _uiState.value.location ?: return
         val stitchedPano = panoramaBuilder.snapshot()
         _uiState.update { state ->
             val baseReport = SolarPotentialEngine.evaluate(
                 horizon = state.horizon,
-                location = state.effectiveLocation,
+                location = currentLoc,
                 systemSizeKw = state.systemSizeKw,
                 currency = state.currency,
                 standRaiseMeters = 0.0,
@@ -331,19 +332,19 @@ class SunCheckViewModel : ViewModel() {
         val demoHorizon = HorizonProfile.demoTerraceWithTrees()
         panoramaBuilder.reset()
         _uiState.update { state ->
+            val demoState = state.copy(isDemoScan = true)
             val baseReport = SolarPotentialEngine.evaluate(
                 horizon = demoHorizon,
-                location = state.effectiveLocation,
+                location = demoState.effectiveLocation,
                 systemSizeKw = state.systemSizeKw,
                 currency = state.currency,
                 standRaiseMeters = 0.0,
                 obstacleDistanceMeters = 8.0
             )
-            state.copy(
+            demoState.copy(
                 screen = AppScreen.RESULT,
                 horizon = demoHorizon,
                 panorama = null,
-                isDemoScan = true,
                 standRaiseMeters = 0f,
                 obstacleDistanceMeters = 8f,
                 report = baseReport,
@@ -377,10 +378,12 @@ class SunCheckViewModel : ViewModel() {
     }
 
     fun goHome() {
+        scanGeneration.incrementAndGet()
         _uiState.update { it.copy(screen = AppScreen.HOME) }
     }
 
     private fun recomputeReport(state: SunCheckUiState): SunCheckUiState {
+        if (!state.hasLiveGps && !state.isDemoScan) return state
         val report = SolarPotentialEngine.evaluate(
             horizon = state.horizon,
             location = state.effectiveLocation,
