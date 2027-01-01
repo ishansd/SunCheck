@@ -179,4 +179,75 @@ class SkyHorizonEngineTest {
         val eastPx = pano.pixels[(SkyDomePanorama.HEIGHT - 1 - 25) * SkyDomePanorama.WIDTH + 90]
         assertTrue("Expected East 25° unseen (0), got 0x${eastPx.toString(16)}", eastPx == 0)
     }
+
+    @Test
+    fun glareRescueRecoversClippedSunAndBrightBalconyWindowWithoutWhiteWallBleed() {
+        val w = 64
+        val h = 64
+        val total = w * h
+        // Top half: ADE20K misclassified blazing sun glare as wall (0) and bright windowpane (8)
+        // Bottom half: sunlit white stone building wall (class 1, RGB = 220, 215, 210 — NOT sensor clipped)
+        val cls = IntArray(total) { idx ->
+            val y = idx / w
+            when {
+                y < 16 -> 0 // misclassified clipped sun core + halo
+                y < 32 -> 8 // bright windowpane glare opening
+                else -> 1   // real sunlit white building wall
+            }
+        }
+        val r = IntArray(total) { idx ->
+            val y = idx / w
+            when {
+                y < 8 -> 254  // clipped sun core
+                y < 16 -> 244 // contiguous bright glare halo
+                y < 32 -> 232 // bright blown-out balcony sky opening
+                else -> 220   // normal sunlit white stone wall
+            }
+        }
+        val g = IntArray(total) { idx ->
+            val y = idx / w
+            when {
+                y < 8 -> 246
+                y < 16 -> 236
+                y < 32 -> 230
+                else -> 215
+            }
+        }
+        val b = IntArray(total) { idx ->
+            val y = idx / w
+            when {
+                y < 8 -> 228
+                y < 16 -> 218
+                y < 32 -> 226
+                else -> 210
+            }
+        }
+
+        val frame = NeuralSkyMaskProcessor.fromAde20kClassMap(cls, w, h, r, g, b)
+        assertTrue("Expected top half rescued as sky (~50%), got ${frame.clearSkyRatio}", frame.clearSkyRatio in 0.45f..0.55f)
+        assertTrue("Bottom sunlit white wall must NOT bleed into sky", frame.mask2d!![50 * w + 32].toInt() == 0)
+        assertTrue("Glare ratio should be detected (> 0.10)", frame.glareRatio > 0.10f)
+    }
+
+    @Test
+    fun highGlareSingleFrameDoesNotWipeOutCleanScannedSky() {
+        val w = 64
+        val h = 64
+        val cleanSky = NeuralSkyMaskProcessor.fromAde20kClassMap(IntArray(w * h) { 2 }, w, h)
+        val glaredWall = NeuralSkyMaskProcessor.fromAde20kClassMap(IntArray(w * h) { 0 }, w, h)
+            .copy(glareRatio = 0.25f)
+
+        val pose = CameraPose(azimuthDeg = 270f, pitchDeg = 20f, rollDeg = 0f, hasSensor = true)
+        val fov = CameraFov(horizontalDeg = 52f, verticalDeg = 66f)
+
+        var profile = HorizonProfile.empty()
+        // 1 clean frame establishes West sky (+2 confidence)
+        profile = SkyHorizonEngine.fuseHorizonIntoProfile(profile, cleanSky, pose, fov)
+        assertTrue("West 25° should be open sky after clean frame", !profile.isBlockedAt(270.0, 25.0))
+
+        // 1 transient heavily-glared frame (-1 confidence) must NOT flip it to wall!
+        profile = SkyHorizonEngine.fuseHorizonIntoProfile(profile, glaredWall, pose, fov)
+        assertTrue("Single glared frame must NOT overwrite clean sky at West 25°", !profile.isBlockedAt(270.0, 25.0))
+        assertTrue("Single glared frame must NOT paint inferred wall at West 75°", !profile.isBlockedAt(270.0, 75.0))
+    }
 }

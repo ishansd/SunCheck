@@ -36,13 +36,15 @@ data class SkyOverlayFrame(
     val mask2d: ByteArray? = null,
     val maskWidth: Int = 0,
     val maskHeight: Int = 0,
-    val columnKinds: ByteArray? = null
+    val columnKinds: ByteArray? = null,
+    val glareRatio: Float = 0f
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is SkyOverlayFrame) return false
         return horizonYNormalized.contentEquals(other.horizonYNormalized) &&
             clearSkyRatio == other.clearSkyRatio &&
+            glareRatio == other.glareRatio &&
             maskWidth == other.maskWidth &&
             maskHeight == other.maskHeight &&
             (mask2d?.contentEquals(other.mask2d) ?: (other.mask2d == null)) &&
@@ -52,6 +54,7 @@ data class SkyOverlayFrame(
     override fun hashCode(): Int {
         var result = horizonYNormalized.contentHashCode()
         result = 31 * result + clearSkyRatio.hashCode()
+        result = 31 * result + glareRatio.hashCode()
         result = 31 * result + maskWidth
         result = 31 * result + maskHeight
         result = 31 * result + (mask2d?.contentHashCode() ?: 0)
@@ -234,7 +237,16 @@ object SkyHorizonEngine {
         if (mask2d != null && overlay.maskWidth > 0 && overlay.maskHeight > 0 &&
             mask2d.size >= overlay.maskWidth * overlay.maskHeight
         ) {
-            return fuse2dMaskIntoSkyDome(current, mask2d, overlay.maskWidth, overlay.maskHeight, pose, fov, azimuthOffsetDeg)
+            return fuse2dMaskIntoSkyDome(
+                current = current,
+                mask2d = mask2d,
+                mw = overlay.maskWidth,
+                mh = overlay.maskHeight,
+                glareRatio = overlay.glareRatio,
+                pose = pose,
+                fov = fov,
+                azimuthOffsetDeg = azimuthOffsetDeg
+            )
         }
 
         // Fallback path for 1D YUV horizon (when neural AI mask is unavailable)
@@ -307,6 +319,7 @@ object SkyHorizonEngine {
         mask2d: ByteArray,
         mw: Int,
         mh: Int,
+        glareRatio: Float,
         pose: CameraPose,
         fov: CameraFov,
         azimuthOffsetDeg: Float
@@ -383,6 +396,12 @@ object SkyHorizonEngine {
 
         val newDome = current.domeCells.copyOf()
         val newMask = current.scannedMask.copyOf()
+        val newConf = current.domeConfidence.copyOf()
+        // Downweight obstruction votes slightly during intense sun glare so a single flared
+        // frame cannot wipe out clean scanned sky while real multi-frame walls still lock in.
+        val isHighGlare = glareRatio >= 0.12f
+        val obsStep = if (isHighGlare) -1 else -2
+        val skyStep = 2
 
         for (az in 0 until HorizonProfile.BIN_COUNT) {
             val topEl = maxSeenEl[az]
@@ -400,10 +419,17 @@ object SkyHorizonEngine {
                 if (sum == 0) continue
 
                 touchedAny = true
+                val frameIsSky = (s >= t && s >= b)
+                val frameObsCell = if (t >= b) HorizonProfile.DOME_TREE else HorizonProfile.DOME_BUILDING
+
+                val prevConf = newConf[idx].toInt()
+                val updatedConf = (prevConf + if (frameIsSky) skyStep else obsStep).coerceIn(-4, 4)
+                newConf[idx] = updatedConf.toByte()
+
                 newDome[idx] = when {
-                    s >= t && s >= b -> HorizonProfile.DOME_SKY
-                    t >= b -> HorizonProfile.DOME_TREE
-                    else -> HorizonProfile.DOME_BUILDING
+                    updatedConf > 0 -> HorizonProfile.DOME_SKY
+                    updatedConf < 0 -> frameObsCell
+                    else -> if (frameIsSky) HorizonProfile.DOME_SKY else frameObsCell
                 }
             }
 
@@ -431,14 +457,15 @@ object SkyHorizonEngine {
                 } else {
                     // Stop if we hit explicitly observed real sky above this wall!
                     if (prev == HorizonProfile.DOME_SKY) break
-                    if (prev == HorizonProfile.DOME_UNSEEN || prev == HorizonProfile.DOME_INFERRED_SKY) {
+                    // During heavy glare, avoid replacing previously inferred open sky with a glare wall
+                    if (prev == HorizonProfile.DOME_UNSEEN || (!isHighGlare && prev == HorizonProfile.DOME_INFERRED_SKY)) {
                         newDome[idx] = HorizonProfile.DOME_INFERRED_BLOCKED
                     }
                 }
             }
         }
 
-        return HorizonProfile.fromDomeCells(newDome, newMask)
+        return HorizonProfile.fromDomeCells(newDome, newMask, newConf)
     }
 
     /**

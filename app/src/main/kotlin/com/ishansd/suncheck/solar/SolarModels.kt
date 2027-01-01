@@ -68,13 +68,15 @@ data class HorizonProfile(
     val elevationsDeg: FloatArray,
     val scannedMask: BooleanArray,
     val obstructionKinds: ByteArray = ByteArray(BIN_COUNT) { ObstructionKind.NONE.code },
-    val domeCells: ByteArray = buildDomeFromLowerHorizon(elevationsDeg, scannedMask, obstructionKinds)
+    val domeCells: ByteArray = buildDomeFromLowerHorizon(elevationsDeg, scannedMask, obstructionKinds),
+    val domeConfidence: ByteArray = ByteArray(BIN_COUNT * ELEV_BINS)
 ) {
     init {
         require(elevationsDeg.size == BIN_COUNT) { "Expected $BIN_COUNT horizon bins" }
         require(scannedMask.size == BIN_COUNT) { "Expected $BIN_COUNT mask entries" }
         require(obstructionKinds.size == BIN_COUNT) { "Expected $BIN_COUNT kind entries" }
         require(domeCells.size == BIN_COUNT * ELEV_BINS) { "Expected ${BIN_COUNT * ELEV_BINS} dome cells" }
+        require(domeConfidence.size == BIN_COUNT * ELEV_BINS) { "Expected ${BIN_COUNT * ELEV_BINS} confidence entries" }
     }
 
     /** Raw 2D dome cell state at [azBin] (0..71) and [elBin] (0..17). */
@@ -250,7 +252,7 @@ data class HorizonProfile(
             }
         }
 
-        return HorizonProfile(newElevs, scannedMask.copyOf(), obstructionKinds.copyOf(), newDome)
+        return HorizonProfile(newElevs, scannedMask.copyOf(), obstructionKinds.copyOf(), newDome, domeConfidence.copyOf())
     }
 
     /**
@@ -274,7 +276,8 @@ data class HorizonProfile(
         return elevationsDeg.contentEquals(other.elevationsDeg) &&
             scannedMask.contentEquals(other.scannedMask) &&
             obstructionKinds.contentEquals(other.obstructionKinds) &&
-            domeCells.contentEquals(other.domeCells)
+            domeCells.contentEquals(other.domeCells) &&
+            domeConfidence.contentEquals(other.domeConfidence)
     }
 
     override fun hashCode(): Int {
@@ -282,6 +285,7 @@ data class HorizonProfile(
         result = 31 * result + scannedMask.contentHashCode()
         result = 31 * result + obstructionKinds.contentHashCode()
         result = 31 * result + domeCells.contentHashCode()
+        result = 31 * result + domeConfidence.contentHashCode()
         return result
     }
 
@@ -331,7 +335,8 @@ data class HorizonProfile(
          */
         fun fromDomeCells(
             domeCells: ByteArray,
-            scannedMask: BooleanArray
+            scannedMask: BooleanArray,
+            domeConfidence: ByteArray = ByteArray(BIN_COUNT * ELEV_BINS)
         ): HorizonProfile {
             val elevs = FloatArray(BIN_COUNT)
             val kinds = ByteArray(BIN_COUNT) { ObstructionKind.NONE.code }
@@ -373,7 +378,7 @@ data class HorizonProfile(
                 }
             }
 
-            return HorizonProfile(elevs, scannedMask, kinds, domeCells)
+            return HorizonProfile(elevs, scannedMask, kinds, domeCells, domeConfidence)
         }
 
         fun empty(): HorizonProfile = HorizonProfile(

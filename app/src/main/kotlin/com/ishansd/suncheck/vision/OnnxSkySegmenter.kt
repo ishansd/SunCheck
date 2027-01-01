@@ -7,13 +7,17 @@ import android.content.Context
 import android.util.Log
 import androidx.camera.core.ImageProxy
 import com.ishansd.suncheck.solar.ObstructionKind
+import com.ishansd.suncheck.solar.SunAngle
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.Collections
+import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 /**
  * Pure-Kotlin post-processor converting a 2D ADE20K (150-class) semantic class map into:
@@ -29,6 +33,8 @@ object NeuralSkyMaskProcessor {
 
     // Standard ADE20K 0-based class IDs (PaddleSeg PP-MobileSeg-Base ADE20K, Apache-2.0)
     const val ADE_CLASS_SKY = 2
+    const val ADE_CLASS_WINDOWPANE = 8
+    const val ADE_CLASS_LIGHT = 82
 
     fun isFoliageClass(classId: Int): Boolean =
         classId == 4 || classId == 17 || classId == 72 // tree, plant, palm
@@ -37,14 +43,31 @@ object NeuralSkyMaskProcessor {
 
     /**
      * Builds a [SkyOverlayFrame] directly from an ADE20K class-ID grid of dimensions [width] x [height].
+     *
+     * Optional per-cell average RGB arrays ([cellR], [cellG], [cellB], length 64x64) and optional
+     * [sunHaloMask] (cells within ~18° of the astronomical sun) enable anti-glare sky rescue:
+     * - Rescues sensor-clipped blazing sun / white-gold glare cores misclassified as wall/ceiling,
+     * - Rescues ADE20K indoor-opening confusion (bright `windowpane` / `light` on balconies),
+     * - Flood-expands contiguous blown-out glare halos connected to sky/sun without bleeding into
+     *   sunlit white walls or foliage.
      */
     fun fromAde20kClassMap(
         classMap: IntArray,
         width: Int,
-        height: Int
+        height: Int,
+        cellR: IntArray? = null,
+        cellG: IntArray? = null,
+        cellB: IntArray? = null,
+        sunHaloMask: BooleanArray? = null
     ): SkyOverlayFrame {
-        val mask = ByteArray(OVERLAY_W * OVERLAY_H)
-        var skyPixels = 0
+        val total = OVERLAY_W * OVERLAY_H
+        val sampledCls = IntArray(total)
+        val isSky = BooleanArray(total)
+        val hasRgb = cellR != null && cellG != null && cellB != null &&
+            cellR.size >= total && cellG.size >= total && cellB.size >= total
+        val luma = IntArray(total)
+        val sat = IntArray(total)
+        var clippedGlareCells = 0
 
         for (oy in 0 until OVERLAY_H) {
             val sy = if (height == OVERLAY_H) {
@@ -59,15 +82,79 @@ object NeuralSkyMaskProcessor {
                 } else {
                     ((ox + 0.5f) / OVERLAY_W * (width - 1)).toInt().coerceIn(0, width - 1)
                 }
+                val idx = rowOff + ox
                 val cls = classMap[sy * width + sx]
-                mask[rowOff + ox] = when {
-                    isSkyClass(cls) -> {
-                        skyPixels++
-                        1 // Green: Clear Sky
-                    }
-                    isFoliageClass(cls) -> 3 // Amber: Trimmable Tree / Palm / Foliage
-                    else -> 0                // Red: Building / Wall / Structure
+                sampledCls[idx] = cls
+
+                if (isSkyClass(cls)) {
+                    isSky[idx] = true
                 }
+
+                if (hasRgb) {
+                    val r = cellR!![idx]
+                    val g = cellG!![idx]
+                    val b = cellB!![idx]
+                    val y = (0.299f * r + 0.587f * g + 0.114f * b).toInt()
+                    val s = max(r, max(g, b)) - min(r, min(g, b))
+                    luma[idx] = y
+                    sat[idx] = s
+
+                    // 1. Sensor-clipped blazing sun / white-gold glare core
+                    val clippedSunCore = r >= 248 && g >= 236 && y >= 242
+                    if (clippedSunCore) clippedGlareCells++
+
+                    // 2. ADE20K indoor-opening misclassification under bright glare (windowpane / light)
+                    val brightWindowOrLight = (cls == ADE_CLASS_WINDOWPANE || cls == ADE_CLASS_LIGHT) &&
+                        y >= 220 && s <= 55
+
+                    // 3. Astronomical sun-disc prior: bright non-foliage glare right on the real Sun
+                    val onSunGlare = sunHaloMask != null && idx < sunHaloMask.size && sunHaloMask[idx] &&
+                        !isFoliageClass(cls) && y >= 216 && r >= 224 && g >= 208 && s <= 75
+
+                    if (clippedSunCore || brightWindowOrLight || onSunGlare) {
+                        isSky[idx] = true
+                    }
+                }
+            }
+        }
+
+        // 4. Flood-expand from sky / clipped sun core into contiguous blown-out glare halo
+        // (never crosses dark edges, foliage, or normal sunlit white walls below luma 234)
+        if (hasRgb) {
+            val next = isSky.copyOf()
+            repeat(12) {
+                var changed = false
+                for (oy in 0 until OVERLAY_H) {
+                    val rowOff = oy * OVERLAY_W
+                    for (ox in 0 until OVERLAY_W) {
+                        val idx = rowOff + ox
+                        if (isSky[idx] || isFoliageClass(sampledCls[idx])) continue
+                        if (luma[idx] < 234 || cellR!![idx] < 236 || cellG!![idx] < 222 || sat[idx] > 55) continue
+                        val adj = (ox > 0 && isSky[idx - 1]) ||
+                            (ox < OVERLAY_W - 1 && isSky[idx + 1]) ||
+                            (oy > 0 && isSky[idx - OVERLAY_W]) ||
+                            (oy < OVERLAY_H - 1 && isSky[idx + OVERLAY_W])
+                        if (adj) {
+                            next[idx] = true
+                            changed = true
+                        }
+                    }
+                }
+                if (!changed) return@repeat
+                next.copyInto(isSky)
+            }
+        }
+
+        val mask = ByteArray(total)
+        var skyPixels = 0
+        for (idx in 0 until total) {
+            mask[idx] = when {
+                isSky[idx] -> {
+                    skyPixels++
+                    1 // Green: Clear Sky
+                }
+                isFoliageClass(sampledCls[idx]) -> 3 // Amber: Trimmable Tree / Palm / Foliage
+                else -> 0                            // Red: Building / Wall / Structure
             }
         }
 
@@ -138,11 +225,12 @@ object NeuralSkyMaskProcessor {
 
         return SkyOverlayFrame(
             horizonYNormalized = smoothed,
-            clearSkyRatio = (skyPixels.toFloat() / (OVERLAY_W * OVERLAY_H)).coerceIn(0f, 1f),
+            clearSkyRatio = (skyPixels.toFloat() / total).coerceIn(0f, 1f),
             mask2d = contoured,
             maskWidth = OVERLAY_W,
             maskHeight = OVERLAY_H,
-            columnKinds = colKinds
+            columnKinds = colKinds,
+            glareRatio = (clippedGlareCells.toFloat() / total).coerceIn(0f, 1f)
         )
     }
 }
@@ -169,9 +257,22 @@ class OnnxSkySegmenter private constructor(
 
     private val inputShape = longArrayOf(1L, 3L, IN_H.toLong(), IN_W.toLong())
     private val classMap = IntArray(OUT_W * OUT_H)
+    private val cellSumR = IntArray(OUT_W * OUT_H)
+    private val cellSumG = IntArray(OUT_W * OUT_H)
+    private val cellSumB = IntArray(OUT_W * OUT_H)
+    private val cellAvgR = IntArray(OUT_W * OUT_H)
+    private val cellAvgG = IntArray(OUT_W * OUT_H)
+    private val cellAvgB = IntArray(OUT_W * OUT_H)
+    private val sunHaloMask = BooleanArray(OUT_W * OUT_H)
 
     @Synchronized
-    fun segment(image: ImageProxy): SkyOverlayFrame {
+    fun segment(
+        image: ImageProxy,
+        pose: CameraPose? = null,
+        fov: CameraFov? = null,
+        azimuthOffsetDeg: Float = 0f,
+        currentSun: SunAngle? = null
+    ): SkyOverlayFrame {
         fillNormalizedNchwFromImageProxy(image)
         inputFloatBuffer.rewind()
 
@@ -186,7 +287,67 @@ class OnnxSkySegmenter private constructor(
             }
         }
 
-        return NeuralSkyMaskProcessor.fromAde20kClassMap(classMap, OUT_W, OUT_H)
+        val hasSunMask = fillSunHaloMask(pose, fov, azimuthOffsetDeg, currentSun)
+
+        return NeuralSkyMaskProcessor.fromAde20kClassMap(
+            classMap = classMap,
+            width = OUT_W,
+            height = OUT_H,
+            cellR = cellAvgR,
+            cellG = cellAvgG,
+            cellB = cellAvgB,
+            sunHaloMask = if (hasSunMask) sunHaloMask else null
+        )
+    }
+
+    /**
+     * Marks cells within ~18° angular radius of the current daytime Sun so clipped glare
+     * right around the solar disc is never misclassified as a solid wall/building.
+     */
+    private fun fillSunHaloMask(
+        pose: CameraPose?,
+        fov: CameraFov?,
+        azimuthOffsetDeg: Float,
+        sun: SunAngle?
+    ): Boolean {
+        if (pose == null || !pose.hasSensor || fov == null || sun == null || sun.elevationDeg < 2.0) {
+            return false
+        }
+        val camAz = ((pose.azimuthDeg + azimuthOffsetDeg) % 360.0 + 360.0) % 360.0
+        var dAz = sun.azimuthDeg - camAz
+        while (dAz > 180.0) dAz -= 360.0
+        while (dAz < -180.0) dAz += 360.0
+        val pitchScale = max(0.30, cos(Math.toRadians(pose.pitchDeg.toDouble().coerceIn(-80.0, 80.0))))
+        val dxWorld = dAz * pitchScale
+        val dyWorld = sun.elevationDeg - pose.pitchDeg.toDouble()
+
+        // Skip quickly if Sun is far outside the camera frame (> 45° from lens center)
+        if (hypot(dxWorld, dyWorld) > max(fov.horizontalDeg, fov.verticalDeg) * 0.85 + 18.0) {
+            return false
+        }
+
+        // Rotate world offset back into rolled camera screen coordinates
+        val rollRad = Math.toRadians(pose.rollDeg.toDouble())
+        val cosR = cos(rollRad)
+        val sinR = sin(rollRad)
+        val sunDxDeg = dxWorld * cosR + dyWorld * sinR
+        val sunDyDeg = -dxWorld * sinR + dyWorld * cosR
+
+        val radiusDeg = 18.0
+        var anyMarked = false
+        for (oy in 0 until OUT_H) {
+            val cellDyDeg = (0.5 - (oy + 0.5) / OUT_H.toDouble()) * fov.verticalDeg
+            val ddy = cellDyDeg - sunDyDeg
+            val rowOff = oy * OUT_W
+            for (ox in 0 until OUT_W) {
+                val cellDxDeg = ((ox + 0.5) / OUT_W.toDouble() - 0.5) * fov.horizontalDeg
+                val ddx = cellDxDeg - sunDxDeg
+                val inside = hypot(ddx, ddy) <= radiusDeg
+                sunHaloMask[rowOff + ox] = inside
+                if (inside) anyMarked = true
+            }
+        }
+        return anyMarked
     }
 
     /**
@@ -221,9 +382,14 @@ class OnnxSkySegmenter private constructor(
         val biasG = MEAN_G / STD_G
         val biasB = MEAN_B / STD_B
 
+        cellSumR.fill(0)
+        cellSumG.fill(0)
+        cellSumB.fill(0)
+
         for (r in 0 until IN_H) {
             val vFrac = (r + 0.5f) / IN_H.toFloat()
             val rowOff = r * IN_W
+            val cellRowOff = (r shr 3) * OUT_W
             for (c in 0 until IN_W) {
                 val uFrac = (c + 0.5f) / IN_W.toFloat()
 
@@ -261,11 +427,22 @@ class OnnxSkySegmenter private constructor(
                 val green = (yVal - 0.344136f * uVal - 0.714136f * vVal).coerceIn(0f, 255f)
                 val blue = (yVal + 1.772f * uVal).coerceIn(0f, 255f)
 
+                val cellIdx = cellRowOff + (c shr 3)
+                cellSumR[cellIdx] += red.toInt()
+                cellSumG[cellIdx] += green.toInt()
+                cellSumB[cellIdx] += blue.toInt()
+
                 val off = rowOff + c
                 inputFloatBuffer.put(off, red * invR - biasR)
                 inputFloatBuffer.put(planeSize + off, green * invG - biasG)
                 inputFloatBuffer.put(2 * planeSize + off, blue * invB - biasB)
             }
+        }
+
+        for (i in 0 until OUT_W * OUT_H) {
+            cellAvgR[i] = cellSumR[i] shr 6 // / 64 (8x8 block per 64x64 cell)
+            cellAvgG[i] = cellSumG[i] shr 6
+            cellAvgB[i] = cellSumB[i] shr 6
         }
     }
 

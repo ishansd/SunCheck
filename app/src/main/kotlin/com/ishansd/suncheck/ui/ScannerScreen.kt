@@ -2,6 +2,7 @@ package com.ishansd.suncheck.ui
 
 import android.graphics.Bitmap
 import android.util.Size
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -29,6 +30,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.WbSunny
@@ -43,7 +45,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -84,6 +90,7 @@ fun ScannerScreen(
     onManualSkyCalibrate: () -> Unit,
     onCalibrateOnSun: () -> Unit,
     onSensitivityChange: (Float) -> Unit,
+    onCycleExposure: () -> Unit,
     onReset: () -> Unit,
     onFinish: () -> Unit,
     onBack: () -> Unit
@@ -91,6 +98,23 @@ fun ScannerScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
+    var boundCamera by remember { mutableStateOf<Camera?>(null) }
+
+    // Apply hardware CameraX exposure compensation (Anti-Glare -1.5 / -2.5 EV prevents sky white-out)
+    LaunchedEffect(boundCamera, state.exposureEv) {
+        val cam = boundCamera ?: return@LaunchedEffect
+        runCatching {
+            val expState = cam.cameraInfo.exposureState
+            if (expState.isExposureCompensationSupported) {
+                val step = expState.exposureCompensationStep.toFloat()
+                if (step > 0f) {
+                    val range = expState.exposureCompensationRange
+                    val idx = (state.exposureEv / step).roundToInt().coerceIn(range.lower, range.upper)
+                    cam.cameraControl.setExposureCompensationIndex(idx)
+                }
+            }
+        }
+    }
 
     val summerArc = remember(state.location.latitudeDeg) {
         SolarAstronomy.daySunArc(state.location.latitudeDeg, 172, stepMinutes = 30)
@@ -142,7 +166,7 @@ fun ScannerScreen(
                                 }
                             }
                         cameraProvider.unbindAll()
-                        cameraProvider.bindToLifecycle(
+                        boundCamera = cameraProvider.bindToLifecycle(
                             lifecycleOwner,
                             CameraSelector.DEFAULT_BACK_CAMERA,
                             preview,
@@ -307,6 +331,20 @@ fun ScannerScreen(
                                         )
                                     }
                                 }
+                                if ((state.overlayFrame?.glareRatio ?: 0f) >= 0.08f) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = SunAmber.copy(alpha = 0.35f)
+                                    ) {
+                                        Text(
+                                            text = "Anti-Glare",
+                                            color = SunGold,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
                             }
                             Text(
                                 text = when {
@@ -381,6 +419,41 @@ fun ScannerScreen(
                             contentDescription = "Reset Scan",
                             tint = Color.White
                         )
+                    }
+
+                    // 1-Tap Anti-Glare Hardware Exposure Control (-1.5 EV / -2.5 EV / Auto 0 EV)
+                    Surface(
+                        onClick = onCycleExposure,
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (state.exposureEv < -0.5f) {
+                            SunAmber.copy(alpha = 0.25f)
+                        } else {
+                            Color.White.copy(alpha = 0.14f)
+                        },
+                        modifier = Modifier.height(50.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Brightness6,
+                                contentDescription = "Exposure Anti-Glare",
+                                tint = if (state.exposureEv < -0.5f) SunGold else Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = when {
+                                    state.exposureEv <= -2.0f -> "-2.5 EV"
+                                    state.exposureEv < -0.5f -> "-1.5 EV"
+                                    else -> "Auto EV"
+                                },
+                                color = if (state.exposureEv < -0.5f) SunGold else Color.White,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
 
                     val canFinish = (state.isAiModelReady || state.skySignature != null) &&

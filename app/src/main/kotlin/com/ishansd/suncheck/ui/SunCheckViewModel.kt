@@ -44,6 +44,7 @@ data class SunCheckUiState(
     val isAiModelReady: Boolean = false,
     val skySignature: SkySignature? = null,
     val skySensitivity: Float = 1.0f,
+    val exposureEv: Float = -1.5f, // Default anti-glare hardware exposure (-1.5 EV prevents white sky clipping)
     val overlayFrame: SkyOverlayFrame? = null,
     val horizon: HorizonProfile = HorizonProfile.empty(),
     val panorama: SkyDomePanorama? = null,
@@ -159,6 +160,18 @@ class SunCheckViewModel : ViewModel() {
         _uiState.update { it.copy(skySensitivity = value.coerceIn(0.45f, 1.75f)) }
     }
 
+    /** Cycles CameraX hardware exposure compensation: -1.5 EV (Anti-Glare) -> -2.5 EV (Direct Sun) -> 0 EV (Auto). */
+    fun cycleExposureEv() {
+        _uiState.update { state ->
+            val next = when {
+                state.exposureEv <= -2.0f -> 0f
+                state.exposureEv < -0.5f -> -2.5f
+                else -> -1.5f
+            }
+            state.copy(exposureEv = next)
+        }
+    }
+
     /**
      * Optical True-North calibration: when user aims crosshair at the real sun and taps,
      * computes exact solar azimuth from GPS + UTC clock and removes RCC rebar magnetic offset.
@@ -203,7 +216,18 @@ class SunCheckViewModel : ViewModel() {
         lastFrameAnalyzeMs = now
 
         val overlay: SkyOverlayFrame = if (aiSeg != null) {
-            aiSeg.segment(imageProxy)
+            val currentSun = SolarAstronomy.sunPositionAtUtc(
+                state.location.latitudeDeg,
+                state.location.longitudeDeg,
+                now
+            )
+            aiSeg.segment(
+                image = imageProxy,
+                pose = state.pose,
+                fov = state.fov,
+                azimuthOffsetDeg = state.azimuthOffsetDeg,
+                currentSun = currentSun
+            )
         } else {
             val yuv = SkyHorizonEngine.downsampleImageProxyToUprightYuv(imageProxy)
             latestYuvRef.set(yuv)
