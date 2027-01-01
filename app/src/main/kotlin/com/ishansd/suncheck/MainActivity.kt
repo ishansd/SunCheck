@@ -26,6 +26,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.ishansd.suncheck.location.LocationTracker
 import com.ishansd.suncheck.ui.AppScreen
 import com.ishansd.suncheck.ui.HomeScreen
+import com.ishansd.suncheck.ui.PanoramaScreen
 import com.ishansd.suncheck.ui.ResultScreen
 import com.ishansd.suncheck.ui.ScannerScreen
 import com.ishansd.suncheck.ui.SunCheckViewModel
@@ -159,6 +160,7 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
             onObstacleDistanceChange = vm::updateObstacleDistance,
             onSystemSizeChange = vm::updateSystemSize,
             onCurrencyChange = vm::updateCurrency,
+            onOpenPanorama = vm::openPanoramaViewer,
             onScanAgain = {
                 val cameraOk = ContextCompat.checkSelfPermission(
                     context,
@@ -177,6 +179,11 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
                 }
             },
             onBackHome = vm::goHome
+        )
+
+        AppScreen.PANORAMA -> PanoramaScreen(
+            state = state,
+            onBack = vm::closePanoramaViewer
         )
     }
 }

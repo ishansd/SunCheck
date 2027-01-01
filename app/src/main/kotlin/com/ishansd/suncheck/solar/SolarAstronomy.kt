@@ -97,15 +97,27 @@ object SolarAstronomy {
     }
 
     /**
-     * Returns daytime sun arc points (elevation >= 0°) for a given [dayOfYear] every 20 minutes.
+     * Returns daytime sun arc points (elevation >= 0°) for a given [dayOfYear] every [stepMinutes].
      */
     fun daySunArc(latitudeDeg: Double, dayOfYear: Int, stepMinutes: Int = 20): List<SunAngle> {
-        val points = mutableListOf<SunAngle>()
+        return daySunArcWithHours(latitudeDeg, dayOfYear, stepMinutes).map { it.second }
+    }
+
+    /**
+     * Returns daytime (solarHour, SunAngle) pairs (elevation >= 0°) for [dayOfYear] every [stepMinutes].
+     */
+    fun daySunArcWithHours(
+        latitudeDeg: Double,
+        dayOfYear: Int,
+        stepMinutes: Int = 15
+    ): List<Pair<Double, SunAngle>> {
+        val points = mutableListOf<Pair<Double, SunAngle>>()
         var minOfDay = 4 * 60
         while (minOfDay <= 20 * 60) {
-            val pos = sunPositionSolarTime(latitudeDeg, dayOfYear, minOfDay / 60.0)
+            val hour = minOfDay / 60.0
+            val pos = sunPositionSolarTime(latitudeDeg, dayOfYear, hour)
             if (pos.elevationDeg >= 0.0) {
-                points.add(pos)
+                points.add(hour to pos)
             }
             minOfDay += stepMinutes
         }

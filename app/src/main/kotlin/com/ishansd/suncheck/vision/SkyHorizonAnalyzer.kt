@@ -351,14 +351,16 @@ object SkyHorizonEngine {
                 if (worldEl < 0.0) continue
 
                 var azShift = 0.0
+                var effectiveDeltaAz = worldDeltaAz
                 if (worldEl > 90.0) {
                     // Pixel looks past zenith over our head onto the opposite azimuth
                     worldEl = (180.0 - worldEl).coerceIn(0.0, 89.9)
                     azShift = 180.0
+                    effectiveDeltaAz = -worldDeltaAz
                 }
 
                 val pitchScale = max(0.30, cos(Math.toRadians(worldEl.coerceIn(0.0, 80.0))))
-                val worldAz = ((pose.azimuthDeg + azimuthOffsetDeg + azShift + worldDeltaAz / pitchScale) % 360.0 + 360.0) % 360.0
+                val worldAz = ((pose.azimuthDeg + azimuthOffsetDeg + azShift + effectiveDeltaAz / pitchScale) % 360.0 + 360.0) % 360.0
                 val azBin = HorizonProfile.azimuthToBin(worldAz)
                 val elBin = (worldEl / HorizonProfile.ELEV_STEP_DEG).toInt().coerceIn(0, HorizonProfile.ELEV_BINS - 1)
                 val cellIdx = azBin * HorizonProfile.ELEV_BINS + elBin

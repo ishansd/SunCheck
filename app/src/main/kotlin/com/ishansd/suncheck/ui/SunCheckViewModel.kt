@@ -16,6 +16,8 @@ import com.ishansd.suncheck.vision.SkyHorizonEngine
 import com.ishansd.suncheck.vision.SkyOverlayFrame
 import com.ishansd.suncheck.vision.SkySignature
 import com.ishansd.suncheck.vision.OnnxSkySegmenter
+import com.ishansd.suncheck.vision.SkyDomePanorama
+import com.ishansd.suncheck.vision.SkyDomePanoramaBuilder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,7 +30,8 @@ import java.util.concurrent.atomic.AtomicReference
 enum class AppScreen {
     HOME,
     SCANNER,
-    RESULT
+    RESULT,
+    PANORAMA
 }
 
 data class SunCheckUiState(
@@ -43,6 +46,7 @@ data class SunCheckUiState(
     val skySensitivity: Float = 1.0f,
     val overlayFrame: SkyOverlayFrame? = null,
     val horizon: HorizonProfile = HorizonProfile.empty(),
+    val panorama: SkyDomePanorama? = null,
     val isDemoScan: Boolean = false,
     // Interactive What-If controls on Result screen
     val standRaiseMeters: Float = 0f,
@@ -68,6 +72,7 @@ class SunCheckViewModel : ViewModel() {
     private val latestYuvRef = AtomicReference<Triple<FloatArray, FloatArray, FloatArray>?>(null)
     private val aiSegmenterRef = AtomicReference<OnnxSkySegmenter?>(null)
     private val aiInitStarted = AtomicBoolean(false)
+    private val panoramaBuilder = SkyDomePanoramaBuilder()
     private var lastFrameAnalyzeMs: Long = 0L
     private var upwardSteadyFrames: Int = 0
 
@@ -112,12 +117,14 @@ class SunCheckViewModel : ViewModel() {
     fun startLiveScan() {
         upwardSteadyFrames = 0
         pendingManualSkyCapture.set(false)
+        panoramaBuilder.reset()
         _uiState.update {
             it.copy(
                 screen = AppScreen.SCANNER,
                 skySignature = null,
                 overlayFrame = null,
                 horizon = HorizonProfile.empty(),
+                panorama = null,
                 isDemoScan = false,
                 standRaiseMeters = 0f,
                 baselineScore = null
@@ -127,11 +134,13 @@ class SunCheckViewModel : ViewModel() {
 
     fun resetScanHorizon() {
         upwardSteadyFrames = 0
+        panoramaBuilder.reset()
         _uiState.update {
             it.copy(
                 skySignature = null,
                 overlayFrame = null,
-                horizon = HorizonProfile.empty()
+                horizon = HorizonProfile.empty(),
+                panorama = null
             )
         }
     }
@@ -164,12 +173,14 @@ class SunCheckViewModel : ViewModel() {
         )
         if (sun.elevationDeg < 2.0) return false
         val offset = ((sun.azimuthDeg.toFloat() - state.pose.azimuthDeg) % 360f + 360f) % 360f
+        panoramaBuilder.reset()
         _uiState.update {
             it.copy(
                 azimuthOffsetDeg = offset,
                 sunLocked = true,
                 // Clear pre-calibration bins so the sweep starts with exact True North
-                horizon = HorizonProfile.empty()
+                horizon = HorizonProfile.empty(),
+                panorama = null
             )
         }
         return true
@@ -225,6 +236,12 @@ class SunCheckViewModel : ViewModel() {
         }
 
         val updatedHorizon = if (state.pose.hasSensor) {
+            panoramaBuilder.fuseFrame(
+                image = imageProxy,
+                pose = state.pose,
+                fov = state.fov,
+                azimuthOffsetDeg = state.azimuthOffsetDeg
+            )
             SkyHorizonEngine.fuseHorizonIntoProfile(
                 current = state.horizon,
                 overlay = overlay,
@@ -245,6 +262,7 @@ class SunCheckViewModel : ViewModel() {
     }
 
     fun finishScanAndShowResults() {
+        val stitchedPano = panoramaBuilder.snapshot()
         _uiState.update { state ->
             val baseReport = SolarPotentialEngine.evaluate(
                 horizon = state.horizon,
@@ -256,6 +274,7 @@ class SunCheckViewModel : ViewModel() {
             )
             state.copy(
                 screen = AppScreen.RESULT,
+                panorama = stitchedPano,
                 standRaiseMeters = 0f,
                 report = baseReport,
                 baselineScore = baseReport.solarScore
@@ -263,8 +282,17 @@ class SunCheckViewModel : ViewModel() {
         }
     }
 
+    fun openPanoramaViewer() {
+        _uiState.update { it.copy(screen = AppScreen.PANORAMA) }
+    }
+
+    fun closePanoramaViewer() {
+        _uiState.update { it.copy(screen = AppScreen.RESULT) }
+    }
+
     fun launchDemoTerrace() {
         val demoHorizon = HorizonProfile.demoTerraceWithTrees()
+        panoramaBuilder.reset()
         _uiState.update { state ->
             val baseReport = SolarPotentialEngine.evaluate(
                 horizon = demoHorizon,
@@ -277,6 +305,7 @@ class SunCheckViewModel : ViewModel() {
             state.copy(
                 screen = AppScreen.RESULT,
                 horizon = demoHorizon,
+                panorama = null,
                 isDemoScan = true,
                 standRaiseMeters = 0f,
                 obstacleDistanceMeters = 8f,

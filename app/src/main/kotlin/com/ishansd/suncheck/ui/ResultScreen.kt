@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Height
 import androidx.compose.material.icons.rounded.Park
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -63,6 +64,7 @@ import com.ishansd.suncheck.solar.CurrencyMode
 import com.ishansd.suncheck.solar.GeoLocation
 import com.ishansd.suncheck.solar.HorizonProfile
 import com.ishansd.suncheck.solar.ObstructionKind
+import com.ishansd.suncheck.solar.SolarAstronomy
 import com.ishansd.suncheck.solar.SolarPotentialEngine
 import com.ishansd.suncheck.solar.SolarReport
 import com.ishansd.suncheck.solar.SunAngle
@@ -84,6 +86,7 @@ fun ResultScreen(
     onObstacleDistanceChange: (Float) -> Unit,
     onSystemSizeChange: (Double) -> Unit,
     onCurrencyChange: (CurrencyMode) -> Unit,
+    onOpenPanorama: () -> Unit,
     onScanAgain: () -> Unit,
     onBackHome: () -> Unit
 ) {
@@ -488,7 +491,7 @@ fun ResultScreen(
                 )
                 HorizonVsSunChart(
                     report = report,
-                    isNorthernHemisphere = state.location.latitudeDeg >= 0.0,
+                    latitudeDeg = state.location.latitudeDeg,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(185.dp)
@@ -497,12 +500,7 @@ fun ResultScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    val labels = if (state.location.latitudeDeg >= 0.0) {
-                        listOf("E (90°)", "SE", "South (180°)", "SW", "W (270°)")
-                    } else {
-                        listOf("W", "NW", "North (0°)", "NE", "E")
-                    }
-                    labels.forEach {
+                    listOf("6 AM", "9 AM", "12 PM", "3 PM", "6 PM").forEach {
                         Text(
                             text = it,
                             style = MaterialTheme.typography.labelSmall,
@@ -514,7 +512,26 @@ fun ResultScreen(
                     LegendDot(SunGold, "Summer")
                     LegendDot(Color(0xFFEA580C), "Winter")
                     LegendDot(Color(0xFFB45309), "Trees")
-                    LegendDot(Color(0xFF1E293B), "Walls/Bldgs")
+                    LegendDot(Color(0xFF1E293B), "Walls/Roofs")
+                }
+
+                OutlinedButton(
+                    onClick = onOpenPanorama,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Rounded.Public, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (state.panorama?.hasCapturedPixels == true) {
+                            "View Stitched 360° Sky Dome Panorama"
+                        } else {
+                            "View 360° Sky Dome Visualization"
+                        },
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
         }
@@ -652,9 +669,27 @@ private fun LegendDot(color: Color, label: String) {
 @Composable
 private fun HorizonVsSunChart(
     report: SolarReport,
-    isNorthernHemisphere: Boolean,
+    latitudeDeg: Double,
     modifier: Modifier = Modifier
 ) {
+    val summerWithHours = androidx.compose.runtime.remember(latitudeDeg) {
+        SolarAstronomy.daySunArcWithHours(latitudeDeg, 172, stepMinutes = 15)
+    }
+    val winterWithHours = androidx.compose.runtime.remember(latitudeDeg) {
+        SolarAstronomy.daySunArcWithHours(latitudeDeg, 355, stepMinutes = 15)
+    }
+    val timeCols = 48 // 15-minute columns across 6 AM..6 PM
+    val startHour = 6.0
+    val endHour = 18.0
+    val spanHours = endHour - startHour
+    val timeColSuns = androidx.compose.runtime.remember(latitudeDeg) {
+        val monthMidDoy = intArrayOf(15, 46, 74, 105, 135, 166, 196, 227, 258, 288, 319, 349)
+        Array(timeCols) { c ->
+            val hour = startHour + ((c + 0.5) / timeCols.toDouble()) * spanHours
+            Array(12) { m -> SolarAstronomy.sunPositionSolarTime(latitudeDeg, monthMidDoy[m], hour) }
+        }
+    }
+
     Canvas(
         modifier = modifier
             .background(Color(0xFFE0F2FE), RoundedCornerShape(12.dp))
@@ -662,17 +697,9 @@ private fun HorizonVsSunChart(
         val w = size.width
         val h = size.height
 
-        // Map azimuth to x in [0..w]:
-        // Northern Hemisphere: 60° (ENE) -> 180° (S) -> 300° (WNW)
-        // Southern Hemisphere: 240° (WSW) -> 0° (N) -> 120° (ESE)
-        fun azToX(azDeg: Double): Float? {
-            val rel = if (isNorthernHemisphere) {
-                azDeg - 60.0
-            } else {
-                ((azDeg - 240.0) % 360.0 + 360.0) % 360.0
-            }
-            if (rel < 0.0 || rel > 240.0) return null
-            return ((rel / 240.0) * w).toFloat()
+        fun hourToX(hour: Double): Float? {
+            if (hour < startHour - 0.25 || hour > endHour + 0.25) return null
+            return (((hour - startHour) / spanHours) * w).toFloat().coerceIn(0f, w)
         }
 
         fun elToY(elDeg: Double): Float = (h * (1.0 - (elDeg.coerceIn(0.0, 90.0) / 90.0))).toFloat()
@@ -688,12 +715,52 @@ private fun HorizonVsSunChart(
             )
         }
 
-        // Draw Summer & Winter Sun Arcs
-        fun drawSunCurve(arc: List<SunAngle>, color: Color, dashed: Boolean) {
+        // Draw 2D Sky Dome obstructions mapped to exact Time of Day (6 AM..6 PM) x Elevation (0°..90°).
+        // For each (hour, elevation), picks the solar azimuth where the sun actually passes at that hour
+        // & height across the year, so every point on the Summer & Winter arcs aligns with its exact dome cell!
+        val elBins = HorizonProfile.ELEV_BINS
+        val cellW = w / timeCols.toFloat()
+        val cellH = h / elBins.toFloat()
+
+        for (c in 0 until timeCols) {
+            val monthSuns = timeColSuns[c]
+            val x0 = c * cellW
+
+            for (eb in 0 until elBins) {
+                val elMid = (eb + 0.5) * HorizonProfile.ELEV_STEP_DEG
+                // Find the month whose sun at this hour is closest to elMid
+                var bestSun = monthSuns[2] // equinox fallback
+                var bestDiff = Double.MAX_VALUE
+                for (sun in monthSuns) {
+                    val diff = kotlin.math.abs(sun.elevationDeg - elMid)
+                    if (diff < bestDiff) {
+                        bestDiff = diff
+                        bestSun = sun
+                    }
+                }
+                val ab = HorizonProfile.azimuthToBin(bestSun.azimuthDeg)
+                if (!report.effectiveHorizon.isCellBlocked(ab, eb)) continue
+
+                val yTop = h - (eb + 1) * cellH
+                val kind = report.effectiveHorizon.cellObstructionKind(ab, eb)
+                val fillColor = when (kind) {
+                    ObstructionKind.TREE -> Color(0xFFB45309).copy(alpha = 0.82f)
+                    ObstructionKind.BUILDING, ObstructionKind.NONE -> Color(0xFF1E293B).copy(alpha = 0.84f)
+                }
+                drawRect(
+                    color = fillColor,
+                    topLeft = Offset(x0, yTop),
+                    size = Size(cellW + 0.8f, cellH + 0.8f)
+                )
+            }
+        }
+
+        // Draw Summer & Winter Sun Arcs by exact Time of Day
+        fun drawSunCurve(arc: List<Pair<Double, SunAngle>>, color: Color, dashed: Boolean) {
             val path = Path()
             var started = false
-            for (pt in arc) {
-                val x = azToX(pt.azimuthDeg) ?: continue
+            for ((hr, pt) in arc) {
+                val x = hourToX(hr) ?: continue
                 val y = elToY(pt.elevationDeg)
                 if (!started) {
                     path.moveTo(x, y)
@@ -715,35 +782,8 @@ private fun HorizonVsSunChart(
             }
         }
 
-        // Draw full 2D Sky Dome obstructions (captures lower walls/trees AND overhead balcony ceilings!)
-        val azBinsInChart = 48 // 240° / 5° = 48 bins
-        val elBins = HorizonProfile.ELEV_BINS
-        val cellW = w / azBinsInChart.toFloat()
-        val cellH = h / elBins.toFloat()
-
-        for (i in 0 until azBinsInChart) {
-            val azDeg = if (isNorthernHemisphere) 60.0 + i * 5.0 else (240.0 + i * 5.0) % 360.0
-            val ab = HorizonProfile.azimuthToBin(azDeg)
-            val x0 = i * cellW
-            for (eb in 0 until elBins) {
-                if (!report.effectiveHorizon.isCellBlocked(ab, eb)) continue
-                val yTop = h - (eb + 1) * cellH
-                val kind = report.effectiveHorizon.cellObstructionKind(ab, eb)
-                val fillColor = when (kind) {
-                    ObstructionKind.TREE -> Color(0xFFB45309).copy(alpha = 0.82f)
-                    ObstructionKind.BUILDING, ObstructionKind.NONE -> Color(0xFF1E293B).copy(alpha = 0.84f)
-                }
-                drawRect(
-                    color = fillColor,
-                    topLeft = Offset(x0, yTop),
-                    size = Size(cellW + 0.8f, cellH + 0.8f)
-                )
-            }
-        }
-
-        // Draw Summer & Winter Sun Arcs on top so user clearly sees which hours pass behind walls/roofs
-        drawSunCurve(report.summerArc, SunGold, dashed = false)
-        drawSunCurve(report.winterArc, Color(0xFFEA580C), dashed = true)
+        drawSunCurve(summerWithHours, SunGold, dashed = false)
+        drawSunCurve(winterWithHours, Color(0xFFEA580C), dashed = true)
     }
 }
 
@@ -766,6 +806,7 @@ private fun ResultScreenPreview() {
             onObstacleDistanceChange = {},
             onSystemSizeChange = {},
             onCurrencyChange = {},
+            onOpenPanorama = {},
             onScanAgain = {},
             onBackHome = {}
         )

@@ -158,4 +158,25 @@ class SkyHorizonEngineTest {
         assertTrue("Observed ceiling at 45° must stay blocked", profile.isBlockedAt(270.0, 45.0))
         assertTrue("Ceiling continuation at 75° must NOT be overwritten with sky", profile.isBlockedAt(270.0, 75.0))
     }
+
+    @Test
+    fun skyDomePanoramaBuilderStitchesPixelsAtTargetAzimuthAndElevation() {
+        val builder = SkyDomePanoramaBuilder()
+        val blueSky = 0xFF38BDF8.toInt()
+        val fov = CameraFov(horizontalDeg = 52f, verticalDeg = 66f)
+        builder.fuseSyntheticPatchForTest(
+            argb = blueSky,
+            pose = CameraPose(azimuthDeg = 270f, pitchDeg = 25f, rollDeg = 0f, hasSensor = true),
+            fov = fov
+        )
+
+        val pano = builder.snapshot()
+        assertTrue("Expected non-null stitched panorama", pano != null && pano.hasCapturedPixels)
+        // Center of view: az = 270°, el = 25° -> x = 270, y = 89 - 25 = 64
+        val centerPx = pano!!.pixels[(SkyDomePanorama.HEIGHT - 1 - 25) * SkyDomePanorama.WIDTH + 270]
+        assertTrue("Expected stitched sky pixel at West 25°, got 0x${centerPx.toString(16)}", centerPx == blueSky)
+        // Opposite side (East 90°) should still be transparent/unseen
+        val eastPx = pano.pixels[(SkyDomePanorama.HEIGHT - 1 - 25) * SkyDomePanorama.WIDTH + 90]
+        assertTrue("Expected East 25° unseen (0), got 0x${eastPx.toString(16)}", eastPx == 0)
+    }
 }
