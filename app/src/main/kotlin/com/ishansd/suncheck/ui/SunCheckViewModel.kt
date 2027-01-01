@@ -15,7 +15,7 @@ import com.ishansd.suncheck.vision.CameraPose
 import com.ishansd.suncheck.vision.SkyHorizonEngine
 import com.ishansd.suncheck.vision.SkyOverlayFrame
 import com.ishansd.suncheck.vision.SkySignature
-import com.ishansd.suncheck.vision.TfliteSkySegmenter
+import com.ishansd.suncheck.vision.OnnxSkySegmenter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -66,7 +66,7 @@ class SunCheckViewModel : ViewModel() {
 
     private val pendingManualSkyCapture = AtomicBoolean(false)
     private val latestYuvRef = AtomicReference<Triple<FloatArray, FloatArray, FloatArray>?>(null)
-    private val aiSegmenterRef = AtomicReference<TfliteSkySegmenter?>(null)
+    private val aiSegmenterRef = AtomicReference<OnnxSkySegmenter?>(null)
     private val aiInitStarted = AtomicBoolean(false)
     private var lastFrameAnalyzeMs: Long = 0L
     private var upwardSteadyFrames: Int = 0
@@ -74,7 +74,7 @@ class SunCheckViewModel : ViewModel() {
     fun initAiSegmenter(appContext: Context) {
         if (!aiInitStarted.compareAndSet(false, true)) return
         viewModelScope.launch(Dispatchers.Default) {
-            val seg = TfliteSkySegmenter.createOrNull(appContext)
+            val seg = OnnxSkySegmenter.createOrNull(appContext)
             if (seg != null) {
                 aiSegmenterRef.set(seg)
                 _uiState.update { it.copy(isAiModelReady = true) }
@@ -177,8 +177,9 @@ class SunCheckViewModel : ViewModel() {
 
     /**
      * Processes a CameraX ImageProxy on the background analyzer thread.
-     * Uses on-device LiteRT Wolosky-Net U2-Net when available (zero calibration, 2D pixel mask);
-     * gracefully falls back to v1.0 zenith-calibrated YUV heuristic if model is unavailable.
+     * Uses on-device Apache-2.0 PP-MobileSeg-Base ADE20K (ONNX Runtime) when available
+     * (zero calibration, 150-class Sky/Tree/Building mask); gracefully falls back to
+     * v1.0 zenith-calibrated YUV heuristic if model is unavailable.
      */
     fun analyzeCameraFrame(imageProxy: ImageProxy) {
         val state = _uiState.value

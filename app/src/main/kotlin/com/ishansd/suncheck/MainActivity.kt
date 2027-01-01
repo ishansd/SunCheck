@@ -86,7 +86,7 @@ fun SunCheckApp(vm: SunCheckViewModel = viewModel()) {
         }
     }
 
-    // Load on-device LiteRT sky-segmentation model once in the background
+    // Load on-device Apache-2.0 PP-MobileSeg-Base sky-segmentation model once in the background
     LaunchedEffect(Unit) {
         vm.initAiSegmenter(context.applicationContext)
     }

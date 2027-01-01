@@ -44,6 +44,10 @@ android {
   buildTypes {
     release {
       isMinifyEnabled = false
+      ndk {
+        // Real Android phones use ARM; exclude x86/x86_64 emulator native libs from release APK
+        abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+      }
       val releaseSigning = signingConfigs.getByName("release")
       signingConfig = if (releaseSigning.storeFile != null) {
         releaseSigning
@@ -62,10 +66,6 @@ android {
     aidl = false
     buildConfig = false
     shaders = false
-  }
-
-  androidResources {
-    noCompress += "tflite"
   }
 
   packaging {
@@ -105,8 +105,8 @@ dependencies {
   implementation(libs.androidx.camera.lifecycle)
   implementation(libs.androidx.camera.view)
 
-  // On-device AI sky segmentation (Google AI Edge LiteRT)
-  implementation(libs.litert)
+  // On-device AI sky segmentation (ONNX Runtime Android, MIT; PP-MobileSeg-Base ADE20K, Apache-2.0)
+  implementation(libs.onnxruntime.android)
 
   // Tooling
   debugImplementation(libs.androidx.compose.ui.tooling)

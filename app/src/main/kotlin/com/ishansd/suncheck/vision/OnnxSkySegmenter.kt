@@ -1,14 +1,17 @@
 package com.ishansd.suncheck.vision
 
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
 import android.content.Context
+import android.util.Log
 import androidx.camera.core.ImageProxy
 import com.ishansd.suncheck.solar.ObstructionKind
-import org.tensorflow.lite.DataType
-import org.tensorflow.lite.Interpreter
-import java.io.FileInputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.channels.FileChannel
+import java.nio.FloatBuffer
+import java.util.Collections
 import kotlin.math.max
 import kotlin.math.min
 
@@ -24,7 +27,7 @@ object NeuralSkyMaskProcessor {
     const val OVERLAY_W = 64
     const val OVERLAY_H = 64
 
-    // ADE20K 0-based class IDs (matching nvidia/segformer-b0-finetuned-ade-512-512 & Qualcomm AI Hub)
+    // Standard ADE20K 0-based class IDs (PaddleSeg PP-MobileSeg-Base ADE20K, Apache-2.0)
     const val ADE_CLASS_SKY = 2
 
     fun isFoliageClass(classId: Int): Boolean =
@@ -44,10 +47,18 @@ object NeuralSkyMaskProcessor {
         var skyPixels = 0
 
         for (oy in 0 until OVERLAY_H) {
-            val sy = ((oy + 0.5f) / OVERLAY_H * (height - 1)).toInt().coerceIn(0, height - 1)
+            val sy = if (height == OVERLAY_H) {
+                oy
+            } else {
+                ((oy + 0.5f) / OVERLAY_H * (height - 1)).toInt().coerceIn(0, height - 1)
+            }
             val rowOff = oy * OVERLAY_W
             for (ox in 0 until OVERLAY_W) {
-                val sx = ((ox + 0.5f) / OVERLAY_W * (width - 1)).toInt().coerceIn(0, width - 1)
+                val sx = if (width == OVERLAY_W) {
+                    ox
+                } else {
+                    ((ox + 0.5f) / OVERLAY_W * (width - 1)).toInt().coerceIn(0, width - 1)
+                }
                 val cls = classMap[sy * width + sx]
                 mask[rowOff + ox] = when {
                     isSkyClass(cls) -> {
@@ -137,73 +148,52 @@ object NeuralSkyMaskProcessor {
 }
 
 /**
- * On-device LiteRT (TFLite) multiclass semantic segmentation engine running Qualcomm AI Hub's
- * quantized W8A8 SegFormer-B0 ADE20K (4.15 MB, 150 classes, Apache-2.0).
+ * On-device ONNX Runtime multiclass semantic segmentation engine running PaddleSeg's
+ * Apache-2.0 PP-MobileSeg-Base ADE20K (150 classes, FP16 weights with fused pre-upsample ArgMax).
  *
- * - Input:  UINT8 RGB [1, 512, 512, 3] (raw 0..255 bytes; normalization baked into graph)
- * - Output: UINT8 logits [1, 128, 128, 150] (direct unsigned argmax over 150 ADE20K classes)
- * - Runs 100% offline on CPU via XNNPACK; distinguishes Sky (class 2) from dark storm clouds,
+ * - Input:  FLOAT32 NCHW [1, 3, 512, 512] (ImageNet-normalized RGB)
+ * - Output: UINT8 [1, 64, 64] (4 KB class-ID map directly from fused ArgMax; avoids 78+ MB logit upsample)
+ * - Runs 100% offline on-device; cleanly distinguishes Sky (class 2) from dark storm clouds,
  *   sunlit white walls, hazy buildings, and trimmable trees/palms!
  */
-class TfliteSkySegmenter private constructor(
-    private val interpreter: Interpreter,
-    private val inWidth: Int,
-    private val inHeight: Int,
-    private val outWidth: Int,
-    private val outHeight: Int,
-    private val numClasses: Int
+class OnnxSkySegmenter private constructor(
+    private val env: OrtEnvironment,
+    private val session: OrtSession,
+    private val inputName: String
 ) : AutoCloseable {
 
-    private val inputBuffer: ByteBuffer = ByteBuffer
-        .allocateDirect(inWidth * inHeight * 3)
+    private val inputFloatBuffer: FloatBuffer = ByteBuffer
+        .allocateDirect(3 * IN_W * IN_H * 4)
         .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
 
-    private val outputBuffer: ByteBuffer = ByteBuffer
-        .allocateDirect(outWidth * outHeight * numClasses)
-        .order(ByteOrder.nativeOrder())
-
-    private val outputBytes = ByteArray(outWidth * outHeight * numClasses)
-    private val sampledClassMap = IntArray(NeuralSkyMaskProcessor.OVERLAY_W * NeuralSkyMaskProcessor.OVERLAY_H)
+    private val inputShape = longArrayOf(1L, 3L, IN_H.toLong(), IN_W.toLong())
+    private val classMap = IntArray(OUT_W * OUT_H)
 
     @Synchronized
     fun segment(image: ImageProxy): SkyOverlayFrame {
-        fillUint8RgbFromImageProxy(image)
-        outputBuffer.rewind()
-        interpreter.run(inputBuffer, outputBuffer)
-        outputBuffer.rewind()
-        outputBuffer.get(outputBytes)
+        fillNormalizedNchwFromImageProxy(image)
+        inputFloatBuffer.rewind()
 
-        // Stride-sample directly onto the 64x64 overlay grid (4,096 pixels x 150 unsigned bytes < 2 ms)
-        val ow = NeuralSkyMaskProcessor.OVERLAY_W
-        val oh = NeuralSkyMaskProcessor.OVERLAY_H
-        for (oy in 0 until oh) {
-            val sy = ((oy + 0.5f) / oh * (outHeight - 1)).toInt().coerceIn(0, outHeight - 1)
-            val outRowBase = oy * ow
-            val tensorRowBase = sy * outWidth
-            for (ox in 0 until ow) {
-                val sx = ((ox + 0.5f) / ow * (outWidth - 1)).toInt().coerceIn(0, outWidth - 1)
-                val base = (tensorRowBase + sx) * numClasses
-                var bestClass = 0
-                var bestVal = outputBytes[base].toInt() and 0xFF
-                for (c in 1 until numClasses) {
-                    val v = outputBytes[base + c].toInt() and 0xFF
-                    if (v > bestVal) {
-                        bestVal = v
-                        bestClass = c
-                    }
+        OnnxTensor.createTensor(env, inputFloatBuffer, inputShape).use { inputTensor ->
+            session.run(Collections.singletonMap(inputName, inputTensor)).use { result ->
+                val outTensor = result[0] as OnnxTensor
+                val outBytes = outTensor.byteBuffer
+                val count = min(classMap.size, outBytes.remaining())
+                for (i in 0 until count) {
+                    classMap[i] = outBytes.get(i).toInt() and 0xFF
                 }
-                sampledClassMap[outRowBase + ox] = bestClass
             }
         }
 
-        return NeuralSkyMaskProcessor.fromAde20kClassMap(sampledClassMap, ow, oh)
+        return NeuralSkyMaskProcessor.fromAde20kClassMap(classMap, OUT_W, OUT_H)
     }
 
     /**
-     * Converts CameraX YUV_420_888 directly into upright UINT8 RGB [1, H, W, 3] tensor bytes
+     * Converts CameraX YUV_420_888 directly into upright ImageNet-normalized NCHW FLOAT32 [1, 3, 512, 512]
      * without allocating intermediate Bitmaps.
      */
-    private fun fillUint8RgbFromImageProxy(image: ImageProxy) {
+    private fun fillNormalizedNchwFromImageProxy(image: ImageProxy) {
         val yPlane = image.planes[0]
         val uPlane = image.planes[1]
         val vPlane = image.planes[2]
@@ -223,12 +213,19 @@ class TfliteSkySegmenter private constructor(
         val rawH = image.height
         val rot = ((image.imageInfo.rotationDegrees % 360) + 360) % 360
 
-        inputBuffer.rewind()
+        val planeSize = IN_W * IN_H
+        val invR = 1f / (255f * STD_R)
+        val invG = 1f / (255f * STD_G)
+        val invB = 1f / (255f * STD_B)
+        val biasR = MEAN_R / STD_R
+        val biasG = MEAN_G / STD_G
+        val biasB = MEAN_B / STD_B
 
-        for (r in 0 until inHeight) {
-            val vFrac = (r + 0.5f) / inHeight.toFloat()
-            for (c in 0 until inWidth) {
-                val uFrac = (c + 0.5f) / inWidth.toFloat()
+        for (r in 0 until IN_H) {
+            val vFrac = (r + 0.5f) / IN_H.toFloat()
+            val rowOff = r * IN_W
+            for (c in 0 until IN_W) {
+                val uFrac = (c + 0.5f) / IN_W.toFloat()
 
                 val sxFrac: Float
                 val syFrac: Float
@@ -260,56 +257,72 @@ class TfliteSkySegmenter private constructor(
                 val uVal = (uBuf.get(uvy * uRowStride + uvx * uPixStride).toInt() and 0xFF) - 128f
                 val vVal = (vBuf.get(uvy * vRowStride + uvx * vPixStride).toInt() and 0xFF) - 128f
 
-                val red = (yVal + 1.402f * vVal).toInt().coerceIn(0, 255)
-                val green = (yVal - 0.344136f * uVal - 0.714136f * vVal).toInt().coerceIn(0, 255)
-                val blue = (yVal + 1.772f * uVal).toInt().coerceIn(0, 255)
+                val red = (yVal + 1.402f * vVal).coerceIn(0f, 255f)
+                val green = (yVal - 0.344136f * uVal - 0.714136f * vVal).coerceIn(0f, 255f)
+                val blue = (yVal + 1.772f * uVal).coerceIn(0f, 255f)
 
-                inputBuffer.put(red.toByte())
-                inputBuffer.put(green.toByte())
-                inputBuffer.put(blue.toByte())
+                val off = rowOff + c
+                inputFloatBuffer.put(off, red * invR - biasR)
+                inputFloatBuffer.put(planeSize + off, green * invG - biasG)
+                inputFloatBuffer.put(2 * planeSize + off, blue * invB - biasB)
             }
         }
     }
 
     override fun close() {
-        runCatching { interpreter.close() }
+        runCatching { session.close() }
     }
 
     companion object {
-        private const val MODEL_ASSET_NAME = "segformer_ade20k.tflite"
+        private const val TAG = "OnnxSkySegmenter"
+        private const val MODEL_ASSET_NAME = "pp_mobileseg_ade20k_fp16.onnx"
+        private const val EXPECTED_MODEL_BYTES = 11_891_685L
+        private const val IN_W = 512
+        private const val IN_H = 512
+        private const val OUT_W = 64
+        private const val OUT_H = 64
 
-        fun createOrNull(context: Context): TfliteSkySegmenter? {
+        private const val MEAN_R = 0.485f
+        private const val MEAN_G = 0.456f
+        private const val MEAN_B = 0.406f
+        private const val STD_R = 0.229f
+        private const val STD_G = 0.224f
+        private const val STD_B = 0.225f
+
+        fun createOrNull(context: Context): OnnxSkySegmenter? {
             return runCatching {
-                val afd = context.assets.openFd(MODEL_ASSET_NAME)
-                val mapped = FileInputStream(afd.fileDescriptor).channel.map(
-                    FileChannel.MapMode.READ_ONLY,
-                    afd.startOffset,
-                    afd.declaredLength
-                )
-                afd.close()
-
-                val opts = Interpreter.Options().apply {
-                    numThreads = 4
-                    useXNNPACK = true
+                val modelFile = ensureCachedModelFile(context)
+                val env = OrtEnvironment.getEnvironment()
+                val opts = OrtSession.SessionOptions().apply {
+                    setIntraOpNumThreads(4)
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                 }
-                val interpreter = Interpreter(mapped, opts)
-                val inTensor = interpreter.getInputTensor(0)
-                val outTensor = interpreter.getOutputTensor(0)
-
-                // Verify expected UINT8 [1, H, W, 3] -> UINT8 [1, OH, OW, C] layout
-                require(inTensor.dataType() == DataType.UINT8 && outTensor.dataType() == DataType.UINT8) {
-                    "Unexpected SegFormer tensor dtypes: in=${inTensor.dataType()}, out=${outTensor.dataType()}"
-                }
-                val inShape = inTensor.shape()
-                val outShape = outTensor.shape()
-                val inH = inShape[1]
-                val inW = inShape[2]
-                val outH = outShape[1]
-                val outW = outShape[2]
-                val numClasses = outShape[3]
-
-                TfliteSkySegmenter(interpreter, inW, inH, outW, outH, numClasses)
+                val session = env.createSession(modelFile.absolutePath, opts)
+                val inputName = session.inputNames.first()
+                Log.i(TAG, "Loaded Apache-2.0 PP-MobileSeg-Base FP16 ONNX ($inputName -> class_ids [1,64,64])")
+                OnnxSkySegmenter(env, session, inputName)
+            }.onFailure { err ->
+                Log.e(TAG, "Failed to initialize ONNX sky segmenter; falling back to YUV", err)
             }.getOrNull()
+        }
+
+        private fun ensureCachedModelFile(context: Context): File {
+            val outFile = File(context.cacheDir, MODEL_ASSET_NAME)
+            if (outFile.exists() && outFile.length() == EXPECTED_MODEL_BYTES) {
+                return outFile
+            }
+            val tmpFile = File(context.cacheDir, "$MODEL_ASSET_NAME.tmp")
+            context.assets.open(MODEL_ASSET_NAME).use { input ->
+                tmpFile.outputStream().use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                }
+            }
+            if (outFile.exists()) outFile.delete()
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
+            }
+            return outFile
         }
     }
 }

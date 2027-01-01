@@ -299,7 +299,7 @@ fun ScannerScreen(
                                         color = LeafGreen.copy(alpha = 0.35f)
                                     ) {
                                         Text(
-                                            text = "SegFormer AI",
+                                            text = "Vision AI",
                                             color = Color(0xFF86EFAC),
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.Bold,
